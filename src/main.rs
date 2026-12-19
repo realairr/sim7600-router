@@ -23,7 +23,20 @@ const HELP: &str = "SIM7600 Router | Preview (no network changes)
   Options: --no-fallback  --no-sim
   sim7600-router --help";
 
+#[cfg(feature = "desktop")]
+mod desktop;
+
 fn main() -> ExitCode {
+    #[cfg(feature = "desktop")]
+    if env::args_os().len() == 1 {
+        return match desktop::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help") if args.len() <= 1 => println!("{HELP}"),

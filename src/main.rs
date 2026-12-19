@@ -1,3 +1,4 @@
+mod modem;
 use std::{env, process::ExitCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,8 @@ fn route(online: bool, automatic: bool, ready: bool) -> Route {
 
 const HELP: &str = "SIM7600 Router | Preview (no network changes)
   sim7600-router                      Open desktop panel (desktop build)
+  sim7600-router ports                List serial ports
+  sim7600-router status PORT          Read SIM and radio status on a free AT port
   sim7600-router simulate up down up  Preview primary link events
   Options: --no-fallback  --no-sim
   sim7600-router --help";
@@ -40,6 +43,16 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help") if args.len() <= 1 => println!("{HELP}"),
+        Some("ports") if args.len() == 1 => {
+            return report(modem::ports().map(|ports| {
+                if ports.is_empty() {
+                    "No serial ports detected".into()
+                } else {
+                    ports.join("\n")
+                }
+            }));
+        }
+        Some("status") if args.len() == 2 => return report(modem::status(&args[1])),
         Some("simulate")
             if args
                 .iter()
@@ -73,4 +86,17 @@ fn fallback_requires_an_outage_and_a_ready_modem() {
     assert_eq!(route(false, true, true), Route::Mobile);
     assert_eq!(route(false, false, true), Route::Offline);
     assert_eq!(route(false, true, false), Route::Offline);
+}
+
+fn report(result: Result<String, String>) -> ExitCode {
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
 }

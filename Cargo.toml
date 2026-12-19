@@ -9,6 +9,7 @@ desktop = ["dep:iced"]
 
 [dependencies]
 iced = { version = "0.13.1", optional = true, default-features = false, features = ["wgpu", "tiny-skia", "fira-sans", "canvas", "tokio"] }
+serialport = { version = "4", default-features = false }
 
 [profile.dev]
 debug = 0

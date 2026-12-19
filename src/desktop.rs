@@ -15,9 +15,13 @@ use std::{
 
 pub fn run() -> iced::Result {
     iced::application("SIM7600 Router   /   Preview", Panel::update, Panel::view)
+        .settings(iced::Settings {
+            default_text_size: iced::Pixels(14.),
+            ..Default::default()
+        })
         .window(iced::window::Settings {
-            size: Size::new(1080., 740.),
-            min_size: Some(Size::new(870., 600.)),
+            size: Size::new(740., 510.),
+            min_size: Some(Size::new(640., 440.)),
             ..Default::default()
         })
         .theme(|panel| panel.theme.clone())
@@ -43,6 +47,8 @@ const PAGES: [&str; 8] = [
 ];
 #[derive(Clone, Debug)]
 enum Msg {
+    Scan,
+    Ports(Result<Vec<String>, String>),
     Page(usize),
     Tick,
     Theme,
@@ -64,6 +70,8 @@ const SSID: usize = 5;
 const PIN: usize = 6;
 const PASSWORD: usize = 7;
 struct Panel {
+    ports: String,
+    scanning: bool,
     page: usize,
     theme: Theme,
     online: bool,
@@ -81,6 +89,8 @@ struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            ports: "".into(),
+            scanning: false,
             page: 0,
             theme: graphite(false),
             online: true,
@@ -101,9 +111,22 @@ impl Panel {
     fn link(&self) -> Route {
         route(self.online, self.auto, self.sim)
     }
-    fn update(&mut self, msg: Msg) {
+    fn update(&mut self, msg: Msg) -> iced::Task<Msg> {
         let before = self.link();
         match msg {
+            Msg::Scan => {
+                self.scanning = true;
+                return iced::Task::perform(async { crate::modem::ports() }, Msg::Ports);
+            }
+            Msg::Ports(result) => {
+                self.scanning = false;
+                self.ports = match result {
+                    Ok(list) if list.is_empty() => "No serial ports detected".into(),
+                    Ok(list) => list.join("\n"),
+                    Err(e) => e,
+                };
+            }
+
             Msg::Page(i) => self.page = i,
             Msg::Theme => self.theme = graphite(!self.light()),
             Msg::Remote(v) => self.remote = v,
@@ -145,6 +168,7 @@ impl Panel {
             ));
             self.events.truncate(50);
         }
+        iced::Task::none()
     }
     fn status(&self) -> &'static str {
         match self.link() {
@@ -161,13 +185,13 @@ impl Panel {
     }
     fn field(&self, id: usize, label: &'static str) -> View<'_> {
         column![
-            text(label).size(14),
+            text(label).size(12),
             text_input(label, &self.fields[id])
                 .on_input(move |s| Msg::Edit(id, s))
                 .secure(matches!(id, PIN | PASSWORD))
-                .padding(11)
+                .padding(8)
         ]
-        .spacing(7)
+        .spacing(4)
         .into()
     }
     fn test(&self) -> View<'_> {
@@ -176,7 +200,7 @@ impl Panel {
         } else {
             "Restore primary"
         })
-        .padding([10, 16])
+        .padding([7, 11])
         .on_press(Msg::Outage)
         .into()
     }
@@ -185,25 +209,25 @@ impl Panel {
         card(
             column![
                 row![
-                    text("LTE traffic").size(19),
+                    text("LTE traffic").size(15),
                     horizontal_space(),
-                    text("Last 60 seconds").size(14)
+                    text("Last 60 seconds").size(12)
                 ],
                 row![
                     text(format!("Download   {down:.1} Mbps")).color(self.accent()),
                     text(format!("Upload   {up:.1} Mbps")).color(upload_color(&self.theme))
                 ]
-                .spacing(26),
+                .spacing(17),
                 canvas(Plot(&self.samples, self.accent()))
                     .width(Fill)
-                    .height(154),
+                    .height(82),
                 row![
-                    text("60s ago").size(12),
+                    text("60s ago").size(11),
                     horizontal_space(),
-                    text("Now").size(12)
+                    text("Now").size(11)
                 ]
             ]
-            .spacing(13),
+            .spacing(8),
         )
     }
     fn usage(&self) -> View<'_> {
@@ -214,8 +238,8 @@ impl Panel {
         let ratio = cap.map(|x| self.used / 1000. / x).unwrap_or_default();
         card(
             column![
-                text("Session data").size(18),
-                text(format!("{:.1} MB", self.used)).size(27),
+                text("Session data").size(14),
+                text(format!("{:.1} MB", self.used)).size(20),
                 progress_bar(0.0..=1., ratio.min(1.) as f32)
                     .height(6)
                     .style(|theme: &Theme| progress_bar::Style {
@@ -232,9 +256,9 @@ impl Panel {
                     Some(v) => format!("{:.1}% of {v} GB   /   Display only", ratio * 100.),
                     None => "Enter a positive limit in GB".into(),
                 })
-                .size(14)
+                .size(12)
             ]
-            .spacing(16),
+            .spacing(10),
         )
     }
     fn overview(&self) -> Column<'_, Msg> {
@@ -251,17 +275,14 @@ impl Panel {
             card(
                 column![
                     row![
-                        column![
-                            text("Connection").size(18),
-                            text(self.status())
-                                .size(26)
-                                .color(if self.link() == Route::Offline {
-                                    Color::from_rgb8(224, 112, 89)
-                                } else {
-                                    self.accent()
-                                })
-                        ]
-                        .spacing(6),
+                        column![text(self.status()).size(20).color(
+                            if self.link() == Route::Offline {
+                                Color::from_rgb8(224, 112, 89)
+                            } else {
+                                self.accent()
+                            }
+                        )]
+                        .spacing(4),
                         horizontal_space(),
                         self.test()
                     ]
@@ -276,36 +297,37 @@ impl Panel {
                         })
                     ]
                 ]
-                .spacing(18)
+                .spacing(12)
             ),
             self.traffic(),
             row![
                 container(self.usage()).width(FillPortion(1)),
                 container(card(
                     column![
-                        text("SIM7600G-H").size(18),
+                        text("SIM7600G-H").size(14),
                         text(if self.sim {
                             "LTE   /   Band 3"
                         } else {
                             "SIM missing"
                         })
-                        .size(24),
+                        .size(18),
                         text(if self.sim {
                             "Demo carrier     -87 dBm"
                         } else {
                             "No signal data"
                         }),
                         button("Network details")
+                            .padding(0)
                             .style(button::text)
                             .on_press(Msg::Page(3))
                     ]
-                    .spacing(8)
+                    .spacing(5)
                 ))
                 .width(FillPortion(1))
             ]
-            .spacing(14)
+            .spacing(9)
         ]
-        .spacing(14)
+        .spacing(9)
     }
     fn hotspot_status(&self) -> &'static str {
         if !self.hotspot {
@@ -321,12 +343,12 @@ impl Panel {
     fn content(&self) -> Column<'_, Msg> {
         match self.page {
             0 => self.overview(),
-            1 => column![self.traffic(), self.test()].spacing(18),
-            2 => column![self.usage(), self.field(LIMIT, "Session limit (GB)")].spacing(20),
+            1 => column![self.traffic(), self.test()].spacing(12),
+            2 => column![self.usage(), self.field(LIMIT, "Session limit (GB)")].spacing(13),
             3 => column![
                 card(
                     column![
-                        text("Modem source").size(20),
+                        text("Modem source").size(16),
                         toggler(self.remote)
                             .label("Remote server")
                             .on_toggle(Msg::Remote),
@@ -336,7 +358,7 @@ impl Panel {
                             text("Local USB   /   SIM7600G-H").into()
                         }
                     ]
-                    .spacing(16)
+                    .spacing(10)
                 ),
                 card(
                     column![
@@ -351,10 +373,10 @@ impl Panel {
                         self.field(APN, "Access point (APN)"),
                         self.field(PIN, "SIM PIN (dummy values only)")
                     ]
-                    .spacing(16)
+                    .spacing(10)
                 )
             ]
-            .spacing(16),
+            .spacing(10),
             4 => {
                 let can_preview =
                     !self.fields[PHONE].trim().is_empty() && !self.fields[BODY].trim().is_empty();
@@ -364,9 +386,9 @@ impl Panel {
                     button("Add local preview")
                         .padding(10)
                         .on_press_maybe(can_preview.then_some(Msg::PreviewSms)),
-                    text("Outbox previews").size(20)
+                    text("Outbox previews").size(16)
                 ]
-                .spacing(16);
+                .spacing(10);
                 for s in &self.messages {
                     body = body.push(card(column![text(s.as_str())]));
                 }
@@ -381,7 +403,7 @@ impl Panel {
                     self.field(PASSWORD, "Wi-Fi password (dummy values only)"),
                     text(self.hotspot_status())
                 ]
-                .spacing(18)
+                .spacing(12)
             )],
             6 => column![card(
                 column![
@@ -389,24 +411,44 @@ impl Panel {
                         .label("Automatic LTE fallback")
                         .on_toggle(Msg::Auto),
                     text("Return to the primary link as soon as it recovers."),
-                    text(self.status()).size(24),
+                    text(self.status()).size(18),
                     self.test(),
                     toggler(self.sim)
                         .label("Simulate SIM present")
                         .on_toggle(Msg::Sim)
                 ]
-                .spacing(20)
+                .spacing(13)
             )],
             _ => {
                 let mut log = column![
-                    text("Simulated route history").size(19),
+                    text("Simulated route history").size(15),
                     button("Clear history").on_press(Msg::Clear)
                 ]
-                .spacing(14);
+                .spacing(9);
                 for e in &self.events {
                     log = log.push(text(e.as_str()));
                 }
-                column![card(log)]
+                column![
+                    card(
+                        column![
+                            row![
+                                text("Local serial ports").size(16),
+                                horizontal_space(),
+                                button("Scan ports")
+                                    .on_press_maybe((!self.scanning).then_some(Msg::Scan))
+                            ]
+                            .align_y(iced::Alignment::Center),
+                            text(if self.scanning {
+                                "Scanning..."
+                            } else {
+                                self.ports.as_str()
+                            })
+                        ]
+                        .spacing(8)
+                    ),
+                    card(log)
+                ]
+                .spacing(10)
             }
         }
     }
@@ -415,9 +457,9 @@ impl Panel {
         for (i, label) in PAGES.iter().enumerate() {
             let selected = self.page == i;
             nav = nav.push(
-                button(text(*label).size(18))
+                button(text(*label).size(14))
                     .width(Fill)
-                    .padding([16, 20])
+                    .padding([10, 14])
                     .style(move |theme, status| nav_style(theme, status, selected))
                     .on_press(Msg::Page(i)),
             );
@@ -429,14 +471,16 @@ impl Panel {
                 "Light mode"
             })
             .style(|theme, status| nav_style(theme, status, false))
-            .padding([16, 20])
+            .padding([10, 14])
             .width(Fill)
             .on_press(Msg::Theme),
         );
         let header = row![
-            text(PAGES[self.page]).size(30),
+            text(PAGES[self.page]).size(22),
             horizontal_space(),
-            text(if self.remote {
+            text(if self.page == 7 {
+                "Local diagnostics"
+            } else if self.remote {
                 "Simulation   /   Remote"
             } else {
                 "Simulation   /   USB"
@@ -446,7 +490,7 @@ impl Panel {
         .align_y(iced::Alignment::Center);
         row![
             container(nav)
-                .width(220)
+                .width(148)
                 .height(Fill)
                 .style(|theme| container::background(sidebar(theme))),
             container(
@@ -455,13 +499,13 @@ impl Panel {
                     scrollable(
                         container(self.content())
                             .width(Fill)
-                            .padding(iced::Padding::default().right(12))
+                            .padding(iced::Padding::default().right(8))
                     )
                     .height(Fill)
                 ]
-                .spacing(16)
+                .spacing(10)
             )
-            .padding(24)
+            .padding(15)
             .width(Fill)
         ]
         .into()
@@ -530,7 +574,7 @@ fn card(body: Column<'_, Msg>) -> View<'_> {
             }
         })
         .width(Fill)
-        .padding(18)
+        .padding(12)
         .into()
 }
 struct Plot<'a>(&'a VecDeque<(f32, f32)>, Color);
@@ -578,18 +622,18 @@ impl canvas::Program<Msg> for Plot<'_> {
 #[test]
 fn usage_only_increases_during_fallback() {
     let mut panel = Panel::default();
-    panel.update(Msg::Tick);
+    let _ = panel.update(Msg::Tick);
     assert_eq!(panel.used, 0.);
-    panel.update(Msg::Outage);
-    panel.update(Msg::Tick);
+    let _ = panel.update(Msg::Outage);
+    let _ = panel.update(Msg::Tick);
     let used = panel.used;
     assert!(used > 0.);
-    panel.update(Msg::Outage);
-    panel.update(Msg::Tick);
+    let _ = panel.update(Msg::Outage);
+    let _ = panel.update(Msg::Tick);
     assert_eq!(panel.used, used);
     assert_eq!(panel.samples.back(), Some(&(0., 0.)));
     for i in 0..PAGES.len() {
-        panel.update(Msg::Page(i));
+        let _ = panel.update(Msg::Page(i));
         let _ = panel.view();
     }
 }

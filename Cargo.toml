@@ -1,0 +1,14 @@
+﻿[package]
+name = "sim7600-router"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:iced"]
+
+[dependencies]
+iced = { version = "0.13.1", optional = true, default-features = false, features = ["tiny-skia", "fira-sans", "canvas", "tokio"] }
+
+[profile.dev]
+debug = 0

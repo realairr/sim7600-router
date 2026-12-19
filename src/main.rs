@@ -1,0 +1,63 @@
+use std::{env, process::ExitCode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Primary,
+    Mobile,
+    Offline,
+}
+
+fn route(online: bool, automatic: bool, ready: bool) -> Route {
+    if online {
+        Route::Primary
+    } else if automatic && ready {
+        Route::Mobile
+    } else {
+        Route::Offline
+    }
+}
+
+const HELP: &str = "SIM7600 Router | Preview (no network changes)
+  sim7600-router                      Open desktop panel (desktop build)
+  sim7600-router simulate up down up  Preview primary link events
+  Options: --no-fallback  --no-sim
+  sim7600-router --help";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("-h" | "--help") if args.len() <= 1 => println!("{HELP}"),
+        Some("simulate")
+            if args
+                .iter()
+                .skip(1)
+                .all(|s| matches!(s.as_str(), "up" | "down" | "--no-fallback" | "--no-sim"))
+                && args.iter().any(|a| a == "up" || a == "down") =>
+        {
+            let auto = !args.iter().any(|a| a == "--no-fallback");
+            let sim = !args.iter().any(|a| a == "--no-sim");
+            println!("Simulation only | No modem or routing changes");
+            for event in args.iter().skip(1).filter(|a| !a.starts_with("--")) {
+                let state = match route(event == "up", auto, sim) {
+                    Route::Primary => "Primary | LTE inactive",
+                    Route::Mobile => "LTE backup",
+                    Route::Offline => "Offline",
+                };
+                println!("Primary {event:4} -> {state}");
+            }
+        }
+        _ => {
+            eprintln!("Invalid arguments.\n{HELP}");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[test]
+fn fallback_requires_an_outage_and_a_ready_modem() {
+    assert_eq!(route(true, true, true), Route::Primary);
+    assert_eq!(route(false, true, true), Route::Mobile);
+    assert_eq!(route(false, false, true), Route::Offline);
+    assert_eq!(route(false, true, false), Route::Offline);
+}

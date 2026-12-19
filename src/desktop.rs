@@ -295,36 +295,108 @@ impl Panel {
         ]
         .spacing(14)
     }
+    fn hotspot_status(&self) -> &'static str {
+        if !self.hotspot {
+            "Hotspot off"
+        } else if self.fields[SSID].trim().is_empty() || self.fields[PASSWORD].len() < 8 {
+            "Enter a name and at least 8 password characters"
+        } else if self.link() != Route::Mobile {
+            "Waiting for LTE"
+        } else {
+            "Simulated hotspot active"
+        }
+    }
     fn content(&self) -> Column<'_, Msg> {
-        match self.page{
- 0=>self.overview(),
- 1=>column![self.traffic(),self.test()].spacing(18),
- 2=>column![self.usage(),self.field(LIMIT,"Session limit (GB)")].spacing(20),
- 3=>column![
- card(column![text("Modem source").size(20),toggler(self.remote).label("Remote server").on_toggle(Msg::Remote),
- if self.remote{self.field(HOST,"Server address (preview only)")}else{text("Local USB   /   SIM7600G-H").into()}].spacing(16)),
- card(column![toggler(self.sim).label("Simulate SIM present").on_toggle(Msg::Sim),
- text(if self.sim{"Demo carrier   /   LTE B3   /   -87 dBm"}else{"No SIM detected"}),
- self.field(APN,"Access point (APN)"),self.field(PIN,"SIM PIN (dummy values only)")].spacing(16))].spacing(16),
- 4=>{
- let mut body=column![self.field(PHONE,"Demo recipient"),self.field(BODY,"Message"),
- button("Add local preview").padding(10).on_press_maybe((!self.fields[PHONE].trim().is_empty()&&!self.fields[BODY].trim().is_empty()).then_some(Msg::PreviewSms)),
- text("Outbox previews").size(20)].spacing(16);
- for s in &self.messages{body=body.push(card(column![text(s.as_str())]));}
- body.push(text("Inbox   /   No incoming messages"))
- }
- 5=>column![card(column![toggler(self.hotspot).label("Share LTE over Wi-Fi").on_toggle(Msg::Hotspot),
- self.field(SSID,"Network name"),self.field(PASSWORD,"Wi-Fi password (dummy values only)"),
- text(if !self.hotspot{"Hotspot off"}else if self.fields[SSID].trim().is_empty()||self.fields[PASSWORD].len()<8{"Enter a name and at least 8 password characters"}else if self.link()!=Route::Mobile{"Waiting for LTE"}else{"Simulated hotspot active"})].spacing(18))],
- 6=>column![card(column![toggler(self.auto).label("Automatic LTE fallback").on_toggle(Msg::Auto),
- text("Use LTE only while the primary link is down. Return to primary on recovery."),
- text(self.status()).size(24),self.test(),toggler(self.sim).label("Simulate SIM present").on_toggle(Msg::Sim)].spacing(20))],
- _=>{
- let mut log=column![text("Simulated route history").size(19),button("Clear history").on_press(Msg::Clear)].spacing(14);
- for e in &self.events{log=log.push(text(e.as_str()));}
- column![card(log)]
- }
- }
+        match self.page {
+            0 => self.overview(),
+            1 => column![self.traffic(), self.test()].spacing(18),
+            2 => column![self.usage(), self.field(LIMIT, "Session limit (GB)")].spacing(20),
+            3 => column![
+                card(
+                    column![
+                        text("Modem source").size(20),
+                        toggler(self.remote)
+                            .label("Remote server")
+                            .on_toggle(Msg::Remote),
+                        if self.remote {
+                            self.field(HOST, "Server address (preview only)")
+                        } else {
+                            text("Local USB   /   SIM7600G-H").into()
+                        }
+                    ]
+                    .spacing(16)
+                ),
+                card(
+                    column![
+                        toggler(self.sim)
+                            .label("Simulate SIM present")
+                            .on_toggle(Msg::Sim),
+                        text(if self.sim {
+                            "Demo carrier   /   LTE B3   /   -87 dBm"
+                        } else {
+                            "No SIM detected"
+                        }),
+                        self.field(APN, "Access point (APN)"),
+                        self.field(PIN, "SIM PIN (dummy values only)")
+                    ]
+                    .spacing(16)
+                )
+            ]
+            .spacing(16),
+            4 => {
+                let can_preview =
+                    !self.fields[PHONE].trim().is_empty() && !self.fields[BODY].trim().is_empty();
+                let mut body = column![
+                    self.field(PHONE, "Demo recipient"),
+                    self.field(BODY, "Message"),
+                    button("Add local preview")
+                        .padding(10)
+                        .on_press_maybe(can_preview.then_some(Msg::PreviewSms)),
+                    text("Outbox previews").size(20)
+                ]
+                .spacing(16);
+                for s in &self.messages {
+                    body = body.push(card(column![text(s.as_str())]));
+                }
+                body.push(text("Inbox   /   No incoming messages"))
+            }
+            5 => column![card(
+                column![
+                    toggler(self.hotspot)
+                        .label("Share LTE over Wi-Fi")
+                        .on_toggle(Msg::Hotspot),
+                    self.field(SSID, "Network name"),
+                    self.field(PASSWORD, "Wi-Fi password (dummy values only)"),
+                    text(self.hotspot_status())
+                ]
+                .spacing(18)
+            )],
+            6 => column![card(
+                column![
+                    toggler(self.auto)
+                        .label("Automatic LTE fallback")
+                        .on_toggle(Msg::Auto),
+                    text("Return to the primary link as soon as it recovers."),
+                    text(self.status()).size(24),
+                    self.test(),
+                    toggler(self.sim)
+                        .label("Simulate SIM present")
+                        .on_toggle(Msg::Sim)
+                ]
+                .spacing(20)
+            )],
+            _ => {
+                let mut log = column![
+                    text("Simulated route history").size(19),
+                    button("Clear history").on_press(Msg::Clear)
+                ]
+                .spacing(14);
+                for e in &self.events {
+                    log = log.push(text(e.as_str()));
+                }
+                column![card(log)]
+            }
+        }
     }
     fn view(&self) -> View<'_> {
         let mut nav = column![
@@ -438,5 +510,23 @@ impl canvas::Program<Msg> for Plot<'_> {
             );
         }
         vec![frame.into_geometry()]
+    }
+}
+#[test]
+fn usage_only_increases_during_fallback() {
+    let mut panel = Panel::default();
+    panel.update(Msg::Tick);
+    assert_eq!(panel.used, 0.);
+    panel.update(Msg::Outage);
+    panel.update(Msg::Tick);
+    let used = panel.used;
+    assert!(used > 0.);
+    panel.update(Msg::Outage);
+    panel.update(Msg::Tick);
+    assert_eq!(panel.used, used);
+    assert_eq!(panel.samples.back(), Some(&(0., 0.)));
+    for i in 0..PAGES.len() {
+        panel.update(Msg::Page(i));
+        let _ = panel.view();
     }
 }

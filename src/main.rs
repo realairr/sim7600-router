@@ -1,4 +1,5 @@
 mod modem;
+mod monitor;
 use std::{env, process::ExitCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,8 @@ fn route(online: bool, automatic: bool, ready: bool) -> Route {
 
 const HELP: &str = "SIM7600 Router | Preview (no network changes)
   sim7600-router                      Open desktop panel (desktop build)
+  sim7600-router check IP:PORT ...    Test TCP reachability once
+  sim7600-router watch IP:PORT ...    Watch reachability (monitor only)
   sim7600-router ports                List serial ports
   sim7600-router status PORT          Read SIM and radio status on a free AT port
   sim7600-router simulate up down up  Preview primary link events
@@ -43,6 +46,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help") if args.len() <= 1 => println!("{HELP}"),
+        Some("check" | "watch") => return monitor::run(&args[1..], args[0] == "watch"),
         Some("ports") if args.len() == 1 => {
             return report(modem::ports().map(|ports| {
                 if ports.is_empty() {

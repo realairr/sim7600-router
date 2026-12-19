@@ -6,7 +6,7 @@ This preview simulates LTE failover in a Rust desktop app and a command-line too
 
 Install [stable Rust with rustup](https://rustup.rs/), then open a new terminal in the folder containing `Cargo.toml`. Cargo comes with Rust. It downloads dependencies and compiles the program on the first run.
 
-Run the iced desktop panel with `cargo run`. On **Overview**, select **Simulate outage**, then **Restore primary**. The LTE graph should return to zero.
+Run the iced desktop panel with `cargo run --release` for an optimized build. The first build takes longer. The desktop uses GPU acceleration when available and includes a software fallback. On **Overview**, select **Simulate outage**, then **Restore primary**. The LTE graph should return to zero.
 
 ## Run without a desktop
 

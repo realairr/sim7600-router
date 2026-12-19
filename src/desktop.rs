@@ -8,7 +8,10 @@ use iced::{
         text, text_input, toggler, vertical_space,
     },
 };
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 pub fn run() -> iced::Result {
     iced::application("SIM7600 Router   /   Preview", Panel::update, Panel::view)
@@ -17,14 +20,14 @@ pub fn run() -> iced::Result {
             min_size: Some(Size::new(870., 600.)),
             ..Default::default()
         })
-        .theme(|p| {
-            if p.light {
-                Theme::Light
+        .theme(|panel| panel.theme.clone())
+        .subscription(|panel| {
+            if panel.link() == Route::Mobile || panel.samples.iter().any(|&v| v != (0., 0.)) {
+                iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick)
             } else {
-                Theme::TokyoNight
+                iced::Subscription::none()
             }
         })
-        .subscription(|_| iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick))
         .run()
 }
 type View<'a> = Element<'a, Msg>;
@@ -62,7 +65,7 @@ const PIN: usize = 6;
 const PASSWORD: usize = 7;
 struct Panel {
     page: usize,
-    light: bool,
+    theme: Theme,
     online: bool,
     auto: bool,
     sim: bool,
@@ -70,7 +73,7 @@ struct Panel {
     hotspot: bool,
     fields: [String; 8],
     samples: VecDeque<(f32, f32)>,
-    seconds: u64,
+    started: Instant,
     used: f64,
     messages: VecDeque<String>,
     events: VecDeque<String>,
@@ -79,7 +82,7 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             page: 0,
-            light: false,
+            theme: graphite(false),
             online: true,
             auto: true,
             sim: true,
@@ -87,7 +90,7 @@ impl Default for Panel {
             hotspot: false,
             fields: ["", "internet", "10", "", "", "SIM7600", "", ""].map(String::from),
             samples: VecDeque::from(vec![(0., 0.); 60]),
-            seconds: 0,
+            started: Instant::now(),
             used: 0.,
             messages: VecDeque::new(),
             events: VecDeque::from(["00:00   Preview started".into()]),
@@ -102,7 +105,7 @@ impl Panel {
         let before = self.link();
         match msg {
             Msg::Page(i) => self.page = i,
-            Msg::Theme => self.light = !self.light,
+            Msg::Theme => self.theme = graphite(!self.light()),
             Msg::Remote(v) => self.remote = v,
             Msg::Sim(v) => self.sim = v,
             Msg::Auto(v) => self.auto = v,
@@ -119,8 +122,7 @@ impl Panel {
                 self.fields[BODY].clear();
             }
             Msg::Tick => {
-                self.seconds += 1;
-                let t = self.seconds as f32;
+                let t = self.started.elapsed().as_secs_f32();
                 let speeds = if self.link() == Route::Mobile {
                     (
                         14. + 6. * (t * 0.4).sin() + 3. * (t * 1.72).sin(),
@@ -137,8 +139,8 @@ impl Panel {
         if self.link() != before {
             self.events.push_front(format!(
                 "{:02}:{:02}   {}",
-                self.seconds / 60,
-                self.seconds % 60,
+                self.started.elapsed().as_secs() / 60,
+                self.started.elapsed().as_secs() % 60,
                 self.status()
             ));
             self.events.truncate(50);
@@ -151,12 +153,11 @@ impl Panel {
             Route::Offline => "No connection",
         }
     }
+    fn light(&self) -> bool {
+        !self.theme.extended_palette().is_dark
+    }
     fn accent(&self) -> Color {
-        if self.light {
-            Color::from_rgb8(0, 104, 101)
-        } else {
-            Color::from_rgb8(91, 222, 193)
-        }
+        self.theme.palette().primary
     }
     fn field(&self, id: usize, label: &'static str) -> View<'_> {
         column![
@@ -190,7 +191,7 @@ impl Panel {
                 ],
                 row![
                     text(format!("Download   {down:.1} Mbps")).color(self.accent()),
-                    text(format!("Upload   {up:.1} Mbps")).color(Color::from_rgb8(154, 133, 235))
+                    text(format!("Upload   {up:.1} Mbps")).color(upload_color(&self.theme))
                 ]
                 .spacing(26),
                 canvas(Plot(&self.samples, self.accent()))
@@ -215,14 +216,25 @@ impl Panel {
             column![
                 text("Session data").size(18),
                 text(format!("{:.1} MB", self.used)).size(27),
-                progress_bar(0.0..=1., ratio.min(1.) as f32).height(6),
+                progress_bar(0.0..=1., ratio.min(1.) as f32)
+                    .height(6)
+                    .style(|theme: &Theme| progress_bar::Style {
+                        background: gray(if theme.extended_palette().is_dark {
+                            65
+                        } else {
+                            225
+                        })
+                        .into(),
+                        bar: theme.palette().primary.into(),
+                        border: iced::Border::default().rounded(3)
+                    }),
                 text(match cap {
                     Some(v) => format!("{:.1}% of {v} GB   /   Display only", ratio * 100.),
                     None => "Enter a positive limit in GB".into(),
                 })
                 .size(14)
             ]
-            .spacing(12),
+            .spacing(16),
         )
     }
     fn overview(&self) -> Column<'_, Msg> {
@@ -240,9 +252,9 @@ impl Panel {
                 column![
                     row![
                         column![
-                            text("ACTIVE CONNECTION").size(12),
+                            text("Connection").size(18),
                             text(self.status())
-                                .size(30)
+                                .size(26)
                                 .color(if self.link() == Route::Offline {
                                     Color::from_rgb8(224, 112, 89)
                                 } else {
@@ -399,33 +411,25 @@ impl Panel {
         }
     }
     fn view(&self) -> View<'_> {
-        let mut nav = column![
-            text("SIM7600").size(26).color(self.accent()),
-            text("Router").size(17),
-            iced::widget::vertical_space().height(22)
-        ]
-        .spacing(5);
+        let mut nav = Column::new();
         for (i, label) in PAGES.iter().enumerate() {
+            let selected = self.page == i;
             nav = nav.push(
-                button(text(*label).size(16))
+                button(text(*label).size(18))
                     .width(Fill)
-                    .padding([11, 14])
-                    .style(if self.page == i {
-                        button::primary
-                    } else {
-                        button::text
-                    })
+                    .padding([16, 20])
+                    .style(move |theme, status| nav_style(theme, status, selected))
                     .on_press(Msg::Page(i)),
             );
         }
         nav = nav.push(vertical_space()).push(
-            button(if self.light {
+            button(if self.light() {
                 "Dark mode"
             } else {
                 "Light mode"
             })
-            .style(button::secondary)
-            .padding(10)
+            .style(|theme, status| nav_style(theme, status, false))
+            .padding([16, 20])
             .width(Fill)
             .on_press(Msg::Theme),
         );
@@ -433,24 +437,27 @@ impl Panel {
             text(PAGES[self.page]).size(30),
             horizontal_space(),
             text(if self.remote {
-                "Remote preview"
+                "Simulation   /   Remote"
             } else {
-                "USB preview"
+                "Simulation   /   USB"
             })
             .color(self.accent())
         ]
         .align_y(iced::Alignment::Center);
         row![
             container(nav)
-                .padding(22)
-                .width(212)
+                .width(220)
                 .height(Fill)
-                .style(container::rounded_box),
+                .style(|theme| container::background(sidebar(theme))),
             container(
                 column![
                     header,
-                    text("Simulation only   /   Temporary data   /   Use sample values").size(14),
-                    scrollable(container(self.content()).width(Fill).padding([0, 10])).height(Fill)
+                    scrollable(
+                        container(self.content())
+                            .width(Fill)
+                            .padding(iced::Padding::default().right(12))
+                    )
+                    .height(Fill)
                 ]
                 .spacing(16)
             )
@@ -460,14 +467,70 @@ impl Panel {
         .into()
     }
 }
+fn gray(value: u8) -> Color {
+    Color::from_rgb8(value, value, value)
+}
+
+fn graphite(light: bool) -> Theme {
+    Theme::custom(
+        if light { "Paper" } else { "Graphite" }.into(),
+        iced::theme::Palette {
+            background: gray(if light { 248 } else { 39 }),
+            text: gray(if light { 32 } else { 247 }),
+            primary: gray(if light { 53 } else { 232 }),
+            success: gray(if light { 70 } else { 210 }),
+            danger: Color::from_rgb8(210, 90, 75),
+        },
+    )
+}
+fn upload_color(theme: &Theme) -> Color {
+    gray(if theme.extended_palette().is_dark {
+        158
+    } else {
+        120
+    })
+}
+fn sidebar(theme: &Theme) -> Color {
+    gray(if theme.extended_palette().is_dark {
+        33
+    } else {
+        234
+    })
+}
+fn nav_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+    let palette = theme.palette();
+    let fill = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            gray(if theme.extended_palette().is_dark {
+                50
+            } else {
+                222
+            })
+        }
+        _ if selected => palette.background,
+        _ => sidebar(theme),
+    };
+    button::Style {
+        background: Some(fill.into()),
+        text_color: palette.text,
+        ..Default::default()
+    }
+}
 fn card(body: Column<'_, Msg>) -> View<'_> {
     container(body)
-        .style(|theme| container::Style {
-            border: iced::Border::default().rounded(14),
-            ..container::rounded_box(theme)
+        .style(|theme: &Theme| {
+            let dark = theme.extended_palette().is_dark;
+            container::Style {
+                background: Some(gray(if dark { 44 } else { 255 }).into()),
+                border: iced::Border::default()
+                    .rounded(8)
+                    .width(1)
+                    .color(gray(if dark { 73 } else { 211 })),
+                ..Default::default()
+            }
         })
         .width(Fill)
-        .padding(20)
+        .padding(18)
         .into()
 }
 struct Plot<'a>(&'a VecDeque<(f32, f32)>, Color);
@@ -489,7 +552,7 @@ impl canvas::Program<Msg> for Plot<'_> {
                 canvas::Stroke::default().with_color(theme.palette().text.scale_alpha(0.13)),
             );
         }
-        for (download, color) in [(true, self.1), (false, Color::from_rgb8(154, 133, 235))] {
+        for (download, color) in [(true, self.1), (false, upload_color(theme))] {
             let path = canvas::Path::new(|p| {
                 for (i, &(down, up)) in self.0.iter().enumerate() {
                     let speed = if download { down } else { up };

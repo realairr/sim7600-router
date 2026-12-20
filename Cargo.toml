@@ -3,6 +3,10 @@ name = "sim7600-router"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "router"
+path = "src/main.rs"
+
 [features]
 default = ["desktop"]
 desktop = ["dep:iced"]

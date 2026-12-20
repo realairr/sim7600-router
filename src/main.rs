@@ -19,15 +19,21 @@ fn route(online: bool, automatic: bool, ready: bool) -> Route {
     }
 }
 
-const HELP: &str = "SIM7600 Router | Preview (no network changes)
-  sim7600-router                      Open desktop panel (desktop build)
-  sim7600-router check IP:PORT ...    Test TCP reachability once
-  sim7600-router watch IP:PORT ...    Watch reachability (monitor only)
-  sim7600-router ports                List serial ports
-  sim7600-router status PORT          Read SIM and radio status on a free AT port
-  sim7600-router simulate up down up  Preview primary link events
-  Options: --no-fallback  --no-sim
-  sim7600-router --help";
+#[cfg(target_os = "linux")]
+mod linux;
+
+const HELP: &str = "SIM7600 Router
+  router help                     Show this help
+  router ports                    List serial ports
+  router status [PORT]            Read status (Linux auto-detects SIM7600)
+  router probe                    Temporarily enable radio and check SIM (Linux)
+  router connect [APN]            Manually activate backup data via NetworkManager (Linux)
+  router disconnect               Remove the router's temporary profile (Linux)
+  router check IP:PORT ...        Test TCP reachability once
+  router watch IP:PORT ...        Monitor only, no route changes
+  router simulate up down up      Simulate failover [--no-fallback] [--no-sim]
+
+With the desktop feature, run router without arguments to open the panel.";
 
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -45,7 +51,7 @@ fn main() -> ExitCode {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("-h" | "--help") if args.len() <= 1 => println!("{HELP}"),
+        None | Some("help" | "-h" | "--help") if args.len() <= 1 => println!("{HELP}"),
         Some("check" | "watch") => return monitor::run(&args[1..], args[0] == "watch"),
         Some("ports") if args.len() == 1 => {
             return report(modem::ports().map(|ports| {
@@ -55,6 +61,20 @@ fn main() -> ExitCode {
                     ports.join("\n")
                 }
             }));
+        }
+        #[cfg(target_os = "linux")]
+        Some("status" | "connect" | "probe" | "disconnect") if args.len() == 1 => {
+            return report(linux::run(&args[0], None));
+        }
+        #[cfg(target_os = "linux")]
+        Some("connect") if args.len() == 2 => return report(linux::run("connect", Some(&args[1]))),
+        #[cfg(not(target_os = "linux"))]
+        Some("status" | "connect" | "probe" | "disconnect")
+            if args.len() == 1 || args[0] == "connect" =>
+        {
+            return report(Err(
+                "Linux only. For serial diagnostics use router status PORT.".into(),
+            ));
         }
         Some("status") if args.len() == 2 => return report(modem::status(&args[1])),
         Some("simulate")

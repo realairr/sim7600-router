@@ -1,6 +1,6 @@
 # SIM7600 Router
 
-This preview simulates LTE failover in a Rust desktop app and a command-line tool (CLI). The panel and simulate command use sample data. The CLI also offers live diagnostics. Use dummy values in the panel.
+This preview simulates LTE failover in a Rust desktop app and a command-line tool (CLI). The panel and simulate command use sample data. The CLI supports live diagnostics and manual Linux mobile data connections. Use dummy values in the panel.
 
 ## First run
 
@@ -32,18 +32,45 @@ Run `cargo build --locked --no-default-features --release` on the target platfor
 **Windows PowerShell**
 
 ```powershell
-.\target\release\sim7600-router.exe --help
-.\target\release\sim7600-router.exe simulate up down up
+.\target\release\router.exe --help
+.\target\release\router.exe simulate up down up
 ```
 
 **Linux or macOS**
 
 ```sh
-./target/release/sim7600-router --help
-./target/release/sim7600-router simulate up down up
+./target/release/router --help
+./target/release/router simulate up down up
 ```
 
 Try `simulate down --no-sim` or `simulate down --no-fallback`. Both report `Offline`. Invalid arguments return exit code 2.
+
+## Linux server with a SIM7600G-H
+
+Install the headless build for your account. Start a new login shell if your PATH does not include ~/.local/bin.
+
+```sh
+cargo install --locked --path . --no-default-features --root ~/.local
+router help
+router status
+router probe
+```
+
+On Linux the CLI finds the AT port by USB ID 1e0e:9001 and interface 02. Direct AT access typically requires dialout membership. Stop any other serial client first. With ModemManager inactive, status reads the radio without enabling it. Probe temporarily enables the radio, reads the SIM, signal and registration, then restores and verifies the previous radio setting. Let it finish. Interrupting it can leave the radio on. A missing SIM is a diagnostic result, but blocks connect.
+
+### Manual mobile data
+
+Use NetworkManager with its WWAN plugin and ModemManager. Once the SIM is ready, start ModemManager if needed with `sudo systemctl start ModemManager`. Wait for the GSM device to appear in `nmcli device`. Managed status uses NetworkManager instead of opening the AT port. Profile changes require NetworkManager authorization.
+
+```sh
+router connect             # use the carrier database
+router status
+router disconnect
+router connect internet    # alternatively, supply your carrier's APN
+router disconnect
+```
+
+Connect explicitly requests mobile data and may incur charges. It creates a temporary IPv4 profile for the matching QMI device, with roaming and autoconnect disabled. Metric 32000 keeps lower-metric default routes preferred. This alone cannot detect upstream outages while an Ethernet route still exists. Watch remains observational. Disconnect deletes only the router profile and leaves ModemManager running. Stop ModemManager before returning the serial port to a different client if it was previously inactive.
 
 ## Live diagnostics
 

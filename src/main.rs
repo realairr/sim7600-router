@@ -76,7 +76,9 @@ fn main() -> ExitCode {
             .map_err(|_| "Example: router limit 50 5".into())
             .and_then(|gb| limit(gb, &plan.join(" "))),
         ["used", gb] => used(gb),
-        ["ussd", code] => sim_port().and_then(|mut port| phone::ussd(&mut *port, code)),
+        ["ussd", code] => sim_port()
+            .and_then(|mut port| phone::ussd(&mut *port, code))
+            .map(|answer| clean(&answer)),
         ["sms"] => sim_port()
             .and_then(|mut port| phone::sms_list(&mut *port))
             .map(|list| show(&list)),
@@ -188,23 +190,30 @@ fn sim_port() -> Result<Box<dyn modem::Port>, String> {
     modem::find()
 }
 
+/// Text from the network could send control codes to the terminal or reorder
+/// what is on the screen.
+fn clean(text: &str) -> String {
+    let keep = |c: &char| {
+        *c == '\n'
+            || !(c.is_control()
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    };
+    text.chars().filter(keep).collect()
+}
+
 fn show(list: &[phone::Sms]) -> String {
     if list.is_empty() {
         return "No messages".into();
     }
     let line = |sms: &phone::Sms| {
         let places: Vec<_> = sms.places.iter().map(u32::to_string).collect();
-        // A message could otherwise send control codes to the terminal.
-        let clean = |text: &str| -> String {
-            let keep = |c: &char| *c == '\n' || !c.is_control();
-            text.chars().filter(keep).collect()
-        };
+        // Indented, so that a message cannot pass for the next entry.
+        let text = clean(&sms.text).replace('\n', "\n  ");
         format!(
-            "[{}] {} {}\n{}",
+            "[{}] {} {}\n  {text}",
             places.join(" "),
             sms.date,
-            clean(&sms.from),
-            clean(&sms.text)
+            clean(&sms.from).replace('\n', " ")
         )
     };
     list.iter().map(line).collect::<Vec<_>>().join("\n\n")
@@ -404,5 +413,25 @@ fn simulate(events: &[&str]) {
             _ => "Offline",
         };
         println!("Primary {event:4} -> {state}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_cannot_fake_the_list() {
+        let list = [phone::Sms {
+            places: vec![1],
+            from: "Bank\n[9]".into(),
+            date: "2026-12-23 19:00".into(),
+            text: "hi\u{1b}[2J\u{202e}\r\n\n[2] 2026-12-23 19:01 +48123".into(),
+            unread: true,
+        }];
+        assert_eq!(
+            show(&list),
+            "[1] 2026-12-23 19:00 Bank [9]\n  hi[2J\n  \n  [2] 2026-12-23 19:01 +48123"
+        );
     }
 }

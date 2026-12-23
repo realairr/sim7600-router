@@ -82,7 +82,7 @@ fn main() -> ExitCode {
         ["sms"] => sim_port()
             .and_then(|mut port| phone::sms_list(&mut *port))
             .map(|list| show(&list)),
-        ["sms", "send", number] => secret("Message: ")
+        ["sms", "send", number] => ask("Message: ")
             .and_then(|text| phone::sms_send(&mut *sim_port()?, number, &text))
             .map(|()| "Sent".into()),
         ["sms", "delete", places @ ..] if !places.is_empty() => places
@@ -277,19 +277,26 @@ fn generation(name: &str) -> Option<modem::Network> {
         .find(|mode| mode.label().eq_ignore_ascii_case(name))
 }
 
-/// Arguments are visible to other users, so secrets come from stdin.
-fn secret(prompt: &str) -> Result<String, String> {
+/// One line from stdin, shown while it is typed.
+fn ask(prompt: &str) -> Result<String, String> {
     eprint!("{prompt}");
     let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Arguments are visible to other users, so secrets come from stdin.
+fn secret(prompt: &str) -> Result<String, String> {
     let hidden = HiddenInput::new();
-    let read = std::io::stdin().lock().read_line(&mut line);
+    let line = ask(prompt);
     if hidden.0.is_some() {
         // The Enter key was not echoed either.
         eprintln!();
     }
-    drop(hidden);
-    read.map_err(|e| e.to_string())?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    line
 }
 
 /// Turns the terminal echo off until dropped. Holds the old setting, or nothing

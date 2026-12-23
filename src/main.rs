@@ -26,6 +26,8 @@ const HELP: &str = "SIM7600 Router
 router-gui opens the window.";
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    os::system_dlls_only();
     let args: Vec<_> = env::args().skip(1).collect();
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     let result = match words.as_slice() {

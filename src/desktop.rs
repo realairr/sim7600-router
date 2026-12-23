@@ -23,6 +23,8 @@ use sim7600_router::{
 use std::{collections::VecDeque, fs, path::PathBuf, sync::mpsc::Sender, thread::JoinHandle};
 
 fn main() -> iced::Result {
+    #[cfg(windows)]
+    sim7600_router::os::system_dlls_only();
     let hidden = std::env::args().any(|arg| arg == "--hidden");
     // Switching adapters needs administrator rights, so ask once at the start.
     #[cfg(windows)]

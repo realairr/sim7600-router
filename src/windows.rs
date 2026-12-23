@@ -280,6 +280,17 @@ pub fn hotspot_saved() -> Option<(String, String)> {
     ))
 }
 
+/// Later loads by name come from System32 only. build.rs covers the DLLs that
+/// are loaded before main.
+pub fn system_dlls_only() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
 pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() }.as_bool()
 }
@@ -301,6 +312,24 @@ pub fn relaunch_as_admin(args: &str) -> bool {
     };
     // Anything up to 32 is an error code.
     result.0 as usize > 32
+}
+
+#[test]
+fn ignores_a_dll_next_to_the_program() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> isize;
+    }
+    let name = format!("sim7600-planted-{}.dll", std::process::id());
+    let planted = std::env::current_exe().unwrap().with_file_name(&name);
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    std::fs::copy(system.join(r"System32\version.dll"), &planted).unwrap();
+    system_dlls_only();
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let loaded = unsafe { LoadLibraryW(wide.as_ptr()) };
+    // A loaded file cannot be deleted, so this only works after a refusal.
+    let _ = std::fs::remove_file(planted);
+    assert_eq!(loaded, 0);
 }
 
 #[test]

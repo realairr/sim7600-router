@@ -107,6 +107,10 @@ pub trait System: Send + 'static {
     fn phone(&mut self) -> Result<Box<dyn modem::Port>, String> {
         Err("No modem.".into())
     }
+    /// Makes the modem's network card usable. Only Windows needs help with that.
+    fn install_adapter(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn wait(&mut self) {
         thread::sleep(Duration::from_secs(1));
     }
@@ -133,6 +137,10 @@ impl System for Real {
     }
     fn down(&mut self) -> Result<(), String> {
         os::lte_down()
+    }
+    #[cfg(windows)]
+    fn install_adapter(&mut self) -> Result<(), String> {
+        os::install_adapter()
     }
     fn status(&mut self) -> Result<modem::Status, String> {
         os::modem_status()
@@ -173,6 +181,7 @@ pub struct Engine<S> {
     silent: bool,
     /// The call was dialed or answered here, so the microphone may open.
     accepted: bool,
+    installed: bool,
     ticks: u32,
     pub state: Snapshot,
 }
@@ -199,6 +208,7 @@ impl<S: System> Engine<S> {
             sound: None,
             silent: false,
             accepted: false,
+            installed: false,
             ticks: 0,
         }
     }
@@ -274,6 +284,7 @@ impl<S: System> Engine<S> {
             if self.switch_usb() {
                 return;
             }
+            self.install_adapter(links.as_ref());
             self.read_modem();
             self.read_sms();
             self.read_gps();
@@ -294,6 +305,18 @@ impl<S: System> Engine<S> {
         }
         if probe_due && let Some(links) = links {
             self.check_primary(&links, publish);
+        }
+    }
+
+    /// Once for every time the modem appears, so a failure does not repeat.
+    fn install_adapter(&mut self, links: Option<&Links>) {
+        if self.state.usb_mode != Some(modem::NETWORK_CARD) {
+            self.installed = false;
+        } else if !self.installed && links.is_some_and(|links| links.lte.is_none()) {
+            self.installed = true;
+            if let Err(error) = self.system.install_adapter() {
+                self.state.message = error;
+            }
         }
     }
 
@@ -593,6 +616,18 @@ impl<S: System> Engine<S> {
         if ok {
             self.paused = false;
         }
+        // A network card connects as soon as it is plugged in. Stop it, or it
+        // would use mobile data while the primary works.
+        if ok
+            && !self.manual
+            && !self.policy.active()
+            && links.lte.as_ref().is_some_and(|lte| lte.up)
+        {
+            if let Err(error) = self.disconnect() {
+                self.state.message = error;
+            }
+            self.refresh();
+        }
         if !self.config.failover || self.manual || self.paused {
             return;
         }
@@ -622,15 +657,6 @@ impl<S: System> Engine<S> {
                         error
                     }
                 };
-            }
-            // A network card connects as soon as it is plugged in. Stop it, or
-            // it would use mobile data while the primary works.
-            failover::Action::None if ok && !self.policy.active() => {
-                if links.lte.as_ref().is_some_and(|lte| lte.up)
-                    && let Err(error) = self.disconnect()
-                {
-                    self.state.message = error;
-                }
             }
             failover::Action::None => {}
         }
@@ -1178,6 +1204,17 @@ mod tests {
         e.read_call();
         e.handle(Command::Answer);
         assert_eq!(e.silent, cfg!(feature = "calls"));
+    }
+
+    #[test]
+    fn stops_an_idle_card_even_without_failover() {
+        for failover in [true, false] {
+            let mut e = engine(online());
+            e.config.failover = failover;
+            e.system.up = true;
+            e.tick(&mut |_| {});
+            assert!(!e.system.up, "failover {failover}");
+        }
     }
 
     #[test]

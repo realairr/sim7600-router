@@ -16,6 +16,8 @@ The program is a single portable file. Closing the window leaves it in the tray,
 
 ## First connection
 
+On Windows, first install the driver for the modem's serial ports. Download [SIM7600X_driver.zip](https://files.waveshare.com/upload/8/8c/SIM7600X_driver.zip) from Waveshare, open the `Windows10` folder, right-click `simser.inf` and choose **Install**. Then unplug the modem and plug it in again. The driver for the network card is part of Windows, and the program sets it up.
+
 1. Connect the modem with a SIM that has a data plan.
 2. The program puts the modem in network card mode, which takes about half a minute, and returns it to the old mode when you quit. **Advanced > USB mode** turns this off.
 3. If your carrier needs an APN or the SIM has a PIN, enter it in **Advanced > SIM and network**.
@@ -49,7 +51,7 @@ These are under **Advanced**. Messages and calls need a working SIM, GPS does no
 | Hotspot | Mobile hotspot | NetworkManager | Opens Internet Sharing settings |
 | Needs | Administrator | sudo or a desktop session, `dialout` for the serial port | Administrator password when switching |
 
-Tested on real hardware so far: reading the modem's status, switching its USB mode and turning GPS on and off, all on Linux. Data connections, failover, the hotspot, messages and calls still wait for a test with a SIM.
+Tested on real hardware so far: reading the modem's status, switching its USB mode and turning GPS on and off, on Linux, and installing the network card on Windows 10. Data connections, failover, the hotspot, messages and calls still wait for a test with a SIM.
 
 ## How failover works
 

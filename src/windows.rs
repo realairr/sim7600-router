@@ -12,8 +12,14 @@ use windows::{
     },
     Win32::{
         Devices::DeviceAndDriverInstallation::{
-            CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_Status, CM_LOCATE_DEVNODE_NORMAL,
-            CM_Locate_DevNodeW, CM_PROB_DISABLED, CR_ACCESS_DENIED, CR_SUCCESS,
+            CM_Disable_DevNode, CM_Enable_DevNode, CM_GETIDLIST_FILTER_ENUMERATOR,
+            CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_Status, CM_Get_Device_ID_ListW,
+            CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CM_PROB_DISABLED, CR_ACCESS_DENIED,
+            CR_SUCCESS, DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DIIDFLAG_NOFINISHINSTALLUI,
+            DiInstallDevice, HDEVINFO, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
+            SP_DRVINFO_DATA_V2_W, SPDIT_CLASSDRIVER, SetupDiBuildDriverInfoList,
+            SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDriverInfoW,
+            SetupDiGetDeviceInstallParamsW, SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW,
         },
         NetworkManagement::{
             IpHelper::{
@@ -66,6 +72,78 @@ fn adapter() -> Option<Adapter> {
             disabled: problem == CM_PROB_DISABLED,
         })
     })
+}
+
+/// Windows has a driver for RNDIS network cards, but the modem does not say that
+/// it is one. This picks that driver, like choosing it by hand in Device Manager.
+pub fn install_adapter() -> Result<(), String> {
+    if modem::usb_mode() != Some(modem::RNDIS) || adapter().is_some() {
+        return Ok(());
+    }
+    if !is_admin() {
+        return Err(ADMIN.into());
+    }
+    with_rndis_driver(|set, device, driver| unsafe {
+        DiInstallDevice(
+            None,
+            set,
+            device,
+            Some(driver),
+            DIIDFLAG_NOFINISHINSTALLUI,
+            None,
+        )
+    })
+    .map_err(|e| format!("Windows did not install the 4G adapter: {}", e.message()))?;
+    // It starts connected and would compete with the primary connection.
+    for _ in 0..40 {
+        if adapter().is_some() {
+            return lte_down();
+        }
+        sleep(Duration::from_millis(250));
+    }
+    Err("The 4G adapter did not start.".into())
+}
+
+fn with_rndis_driver(
+    action: impl FnOnce(HDEVINFO, &SP_DEVINFO_DATA, &SP_DRVINFO_DATA_V2_W) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    let mut ids = vec![0; 8192];
+    let flags = CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_FILTER_ENUMERATOR;
+    let inf =
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()) + r"\INF\rndiscmp.inf";
+    unsafe {
+        // An unknown device leaves the list empty, and opening it then fails.
+        CM_Get_Device_ID_ListW(w!(r"USB\VID_1E0E&PID_9011&MI_00"), &mut ids, flags);
+        let set = SetupDiCreateDeviceInfoList(None, None)?;
+        let find = || {
+            let mut device = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            SetupDiOpenDeviceInfoW(set, PCWSTR(ids.as_ptr()), None, 0, Some(&mut device))?;
+            let mut params = SP_DEVINSTALL_PARAMS_W {
+                cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
+                ..Default::default()
+            };
+            SetupDiGetDeviceInstallParamsW(set, Some(&device), &mut params)?;
+            params.Flags |= DI_ENUMSINGLEINF;
+            params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
+            for (to, from) in params.DriverPath.iter_mut().zip(inf.encode_utf16()) {
+                *to = from;
+            }
+            SetupDiSetDeviceInstallParamsW(set, Some(&device), &params)?;
+            SetupDiBuildDriverInfoList(set, Some(&mut device), SPDIT_CLASSDRIVER)?;
+            let mut driver = SP_DRVINFO_DATA_V2_W {
+                cbSize: size_of::<SP_DRVINFO_DATA_V2_W>() as u32,
+                ..Default::default()
+            };
+            SetupDiEnumDriverInfoW(set, Some(&device), SPDIT_CLASSDRIVER, 0, &mut driver)?;
+            Ok((device, driver))
+        };
+        let result = find().and_then(|(device, driver)| action(set, &device, &driver));
+        let _ = SetupDiDestroyDeviceInfoList(set);
+        result
+    }
 }
 
 fn interface(guid: GUID) -> Option<MIB_IF_ROW2> {
@@ -173,12 +251,10 @@ fn prefer(index: u32, family: ADDRESS_FAMILY) -> Result<(), String> {
 }
 
 pub fn lte_up(_apn: &str) -> Result<(), String> {
+    install_adapter()?;
     let adapter = adapter().ok_or_else(|| match modem::usb_mode() {
         None => "No modem. Connect the SIM7600 over USB.".to_owned(),
-        Some(modem::RNDIS) => {
-            "Windows has no driver for the modem's network card. In Device Manager choose Microsoft, Remote NDIS Compatible Device."
-                .into()
-        }
+        Some(modem::RNDIS) => "The 4G adapter is not ready yet. Try again in a moment.".into(),
         Some(_) => "The modem is not in RNDIS mode yet.".into(),
     })?;
     if !is_admin() {
@@ -312,6 +388,18 @@ pub fn relaunch_as_admin(args: &str) -> bool {
     };
     // Anything up to 32 is an error code.
     result.0 as usize > 32
+}
+
+#[test]
+#[ignore = "needs the modem in RNDIS mode and an administrator"]
+fn installs_the_adapter() {
+    with_rndis_driver(|_, _, driver| {
+        println!("{}", String::from_utf16_lossy(&driver.Description));
+        Ok(())
+    })
+    .unwrap();
+    install_adapter().unwrap();
+    assert!(adapter().unwrap().disabled);
 }
 
 #[test]

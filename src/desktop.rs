@@ -157,6 +157,8 @@ struct App {
     code: String,
     to: String,
     text: String,
+    /// From the click until the result, so a second click cannot send twice.
+    sending: bool,
     number: String,
     /// The message that waits for a second click.
     delete: Option<Vec<u32>>,
@@ -231,6 +233,7 @@ impl App {
             code,
             to: String::new(),
             text: String::new(),
+            sending: false,
             number: String::new(),
             delete: None,
             advanced: false,
@@ -269,10 +272,14 @@ impl App {
         match message {
             Message::State(state) => {
                 let rang = self.incoming();
+                let sent = self.state.busy == engine::SENDING && state.busy != engine::SENDING;
                 self.state = *state;
-                // Keep the text when sending failed.
-                if self.state.message.starts_with("Message sent") {
-                    self.text.clear();
+                if sent {
+                    self.sending = false;
+                    // Keep the text when sending failed.
+                    if self.state.message.starts_with("Message sent") {
+                        self.text.clear();
+                    }
                 }
                 if self.page == Page::Messages && self.window.is_some() && self.unread() > 0 {
                     let _ = self.commands.send(Command::SmsSeen);
@@ -366,6 +373,7 @@ impl App {
             Message::Send(command) => {
                 self.usb_mode = None;
                 self.delete = None;
+                self.sending |= matches!(command, Command::SendSms(..));
                 self.send(command);
             }
             Message::Edit(field, value) => {
@@ -899,7 +907,8 @@ impl App {
             1 => "1 SMS".into(),
             parts => format!("{parts} SMS"),
         };
-        let ready = self.sim_ready() && !self.to.is_empty() && !self.text.is_empty();
+        let ready =
+            self.sim_ready() && !self.sending && !self.to.is_empty() && !self.text.is_empty();
         let mut page = column![card(
             column![
                 self.input(Field::To, "Phone number", &self.to),

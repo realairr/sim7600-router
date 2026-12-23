@@ -874,13 +874,16 @@ impl<S: System> Engine<S> {
 const RESTARTING: &str = "The modem is restarting.";
 const LIMIT: &str = "Your data limit is used up. Raise it on the Data page to connect.";
 
+/// What `Snapshot::busy` says while a message goes out.
+pub const SENDING: &str = "Sending the message";
+
 fn busy(command: &Command) -> &'static str {
     match command {
         Command::Connect => "Connecting 4G",
         Command::Disconnect => "Disconnecting 4G",
         Command::Hotspot(Some(_)) => "Starting hotspot",
         Command::Ussd(_) => "Asking the carrier",
-        Command::SendSms(..) => "Sending the message",
+        Command::SendSms(..) => SENDING,
         Command::Dial(_) => "Calling",
         _ => "Working",
     }

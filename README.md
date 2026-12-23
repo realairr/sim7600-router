@@ -1,6 +1,6 @@
 # SIM7600 Router
 
-A small tray program for the SIM7600G-H USB modem. Plug the modem in when your internet is gone and it puts the computer online over 4G, with 3G and 2G as fallback. It can also watch your normal connection, take over when it fails and step back when it returns.
+A small tray program for the SIM7600G-H USB modem. Plug the modem in when your internet is gone and it puts the computer online over 4G, with 3G and 2G as fallback. It can also watch your normal connection, take over when it fails and step back when it returns. Text messages, calls and GPS work from the same window.
 
 ## Run
 
@@ -9,6 +9,8 @@ Install [stable Rust](https://rustup.rs/), then:
 ```sh
 cargo run --release --bin router-gui
 ```
+
+On Linux, call sound needs the ALSA headers to build: `libasound2-dev` on Ubuntu, `alsa-lib-devel` on Fedora.
 
 The program is a single portable file. Closing the window leaves it in the tray, and Quit in the tray menu disconnects 4G. On Windows it asks for administrator rights at the start, because it switches a network adapter.
 
@@ -27,7 +29,17 @@ Settings and data usage are in `Documents/sim7600-router`, or in the system's co
 
 The program starts at login by default. On Windows this puts a copy in Program Files, because a file that starts as administrator must not be replaceable by other programs. Turning the option off removes it.
 
-The data limit stops 4G when the plan is used up. The modem cannot know when your plan renews, so set that day yourself. Only traffic that passes while the program runs is counted, and your carrier's count may differ.
+The data limit stops 4G when the plan is used up. The modem cannot know when your plan renews, so set it yourself: a day of the month, or a number of days from a start date, which is usual for prepaid.
+
+Only traffic that passes while the program runs is counted. **Data > Ask the carrier** sends a code such as `*100#` and shows the answer. Carriers word it differently, so the program does not read numbers from it. Enter the real total under **Correct the used data** and counting continues from there until the plan renews.
+
+## Messages, calls and GPS
+
+These are under **Advanced**. Messages and calls need a working SIM, GPS does not.
+
+- **Messages** stay in the SIM's memory. Long texts and all alphabets work. The program shows how many messages a text costs.
+- **Calls** use the default microphone and speakers. The window opens when somebody calls. Your carrier must support calls on this modem.
+- **GPS** needs an antenna on the modem's GNSS connector and a view of the sky. It is off until you turn it on.
 
 ## Systems
 
@@ -37,7 +49,7 @@ The data limit stops 4G when the plan is used up. The modem cannot know when you
 | Hotspot | Mobile hotspot | NetworkManager | Opens Internet Sharing settings |
 | Needs | Administrator | sudo or a desktop session, `dialout` for the serial port | Administrator password when switching |
 
-Live data connections, failover and the hotspot have not been tested on real hardware yet. Reading the modem's status and switching its USB mode work on Linux.
+Tested on real hardware so far: reading the modem's status, switching its USB mode and turning GPS on and off, all on Linux. Data connections, failover, the hotspot, messages and calls still wait for a test with a SIM.
 
 ## How failover works
 
@@ -58,6 +70,10 @@ router mode rndis           # also ecm and qmi
 router hotspot MyWiFi       # asks for the password
 router usage
 router limit 50 5           # stop at 50 GB, the plan renews on day 5
+router ussd "*100#"         # ask the carrier what is left
+router sms                  # list messages
+router sms send +48123456789
+router gps
 ```
 
 `router help` lists everything. Close the window before you change settings here. Only `router run` counts data and switches the USB mode by itself. `SIM7600_ROUTER_DIR` sets another data folder.

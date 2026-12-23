@@ -1,8 +1,8 @@
 use sim7600_router::{
     config::{self, Config},
     engine::{self, Command},
-    modem, monitor, os,
-    usage::{self, Usage},
+    modem, monitor, os, phone,
+    usage::{self, Plan, Usage},
 };
 use std::{env, io::BufRead, process::ExitCode, sync::mpsc::channel};
 
@@ -16,7 +16,14 @@ const HELP: &str = "SIM7600 Router
   router pin                      Unlock the SIM, reads the PIN from stdin
   router hotspot NAME | off       Share over Wi-Fi, reads the password from stdin
   router usage                    Mobile data used in this plan period
-  router limit GB DAY | off       Stop at GB, count from DAY of the month
+  router limit GB DAY | off       Stop at GB, the plan renews on DAY of the month
+  router limit GB DAYS DATE       Same for a plan of DAYS, one started on DATE
+  router used GB                  Correct the total to what the carrier says
+  router ussd CODE                Ask the carrier, for example *100#
+  router sms                      List received messages
+  router sms send NUMBER          Send a message, reads the text from stdin
+  router sms delete PLACE ...     Delete messages by their place in the SIM
+  router gps                      Wait for a position, then turn GPS off
   router ports                    List serial ports
   router probe [PORT]             Turn the radio on briefly and check the SIM
   router check IP:PORT ...        Test TCP reachability once
@@ -63,11 +70,27 @@ fn main() -> ExitCode {
             .and_then(|()| modem::set_network(generation(network).unwrap_or(modem::Network::Auto)))
             .map(|()| format!("Network set to {network}")),
         ["usage"] => usage(),
-        ["limit", "off"] => limit(0, 1),
-        ["limit", gb, day] => match (gb.parse(), day.parse()) {
-            (Ok(gb), Ok(day @ 1..=31)) => limit(gb, day),
-            _ => Err("Example: router limit 50 5".into()),
-        },
+        ["limit", "off"] => limit(0, "1"),
+        ["limit", gb, plan @ ..] if !plan.is_empty() => gb
+            .parse()
+            .map_err(|_| "Example: router limit 50 5".into())
+            .and_then(|gb| limit(gb, &plan.join(" "))),
+        ["used", gb] => used(gb),
+        ["ussd", code] => sim_port().and_then(|mut port| phone::ussd(&mut *port, code)),
+        ["sms"] => sim_port()
+            .and_then(|mut port| phone::sms_list(&mut *port))
+            .map(|list| show(&list)),
+        ["sms", "send", number] => secret("Message: ")
+            .and_then(|text| phone::sms_send(&mut *sim_port()?, number, &text))
+            .map(|()| "Sent".into()),
+        ["sms", "delete", places @ ..] if !places.is_empty() => places
+            .iter()
+            .map(|place| place.parse())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Use the numbers from router sms".into())
+            .and_then(|places| phone::sms_delete(&mut *sim_port()?, &places))
+            .map(|()| "Deleted".into()),
+        ["gps"] => gps(),
         ["pin"] => os::serial_free()
             .and_then(|()| secret("SIM PIN: "))
             .and_then(|pin| modem::unlock(&pin))
@@ -116,26 +139,110 @@ fn status() -> Result<String, String> {
 fn usage() -> Result<String, String> {
     let config = Config::load();
     let dir = config::dir().ok_or("No home directory.")?;
-    let start = usage::period_start(usage::today(), config.reset_day);
-    let used = Usage::load(&dir)?.since(start) as f64 / 1e9;
+    let today = usage::today();
+    let used = config.used(&Usage::load(&dir)?, today) as f64 / 1e9;
     let limit = match config.limit {
         0 => String::new(),
         gb => format!(" of {gb} GB"),
     };
-    Ok(format!(
-        "{used:.2} GB{limit} since {:04}-{:02}-{:02}",
-        start.0, start.1, start.2
-    ))
+    let start = usage::show_date(config.plan.start(today));
+    Ok(format!("{used:.2} GB{limit} since {start}"))
 }
 
-fn limit(limit: u32, reset_day: u8) -> Result<String, String> {
+fn limit(limit: u32, plan: &str) -> Result<String, String> {
+    let plan =
+        Plan::parse(plan).ok_or("Examples: router limit 50 5, router limit 50 30 2026-12-05")?;
     Config {
         limit,
-        reset_day,
+        plan,
         ..Config::load()
     }
     .save()
     .map(|()| "Data plan saved".into())
+}
+
+fn used(gb: &str) -> Result<String, String> {
+    let bytes = usage::parse_gb(gb).ok_or("Example: router used 12.5")?;
+    let mut config = Config::load();
+    let dir = config::dir().ok_or("No home directory.")?;
+    config.set_used(&Usage::load(&dir)?, usage::today(), bytes);
+    config.save()?;
+    usage()
+}
+
+fn port() -> Result<Box<dyn modem::Port>, String> {
+    os::serial_free()?;
+    modem::find()
+}
+
+/// The modem answers a plain ERROR without a SIM, so find the reason first.
+fn sim_port() -> Result<Box<dyn modem::Port>, String> {
+    os::serial_free()?;
+    let status = modem::status(None)?;
+    if let Some(problem) = status.problem() {
+        return Err(problem);
+    }
+    if !status.radio {
+        return Err("The modem's radio is off. router connect turns it on.".into());
+    }
+    modem::find()
+}
+
+fn show(list: &[phone::Sms]) -> String {
+    if list.is_empty() {
+        return "No messages".into();
+    }
+    let line = |sms: &phone::Sms| {
+        let places: Vec<_> = sms.places.iter().map(u32::to_string).collect();
+        // A message could otherwise send control codes to the terminal.
+        let clean = |text: &str| -> String {
+            let keep = |c: &char| *c == '\n' || !c.is_control();
+            text.chars().filter(keep).collect()
+        };
+        format!(
+            "[{}] {} {}\n{}",
+            places.join(" "),
+            sms.date,
+            clean(&sms.from),
+            clean(&sms.text)
+        )
+    };
+    list.iter().map(line).collect::<Vec<_>>().join("\n\n")
+}
+
+fn gps() -> Result<String, String> {
+    // Ctrl+C must not leave the receiver on.
+    let (stop, stopped) = channel();
+    ctrlc::set_handler(move || {
+        let _ = stop.send(());
+    })
+    .map_err(|e| e.to_string())?;
+    let mut port = port()?;
+    phone::gps_power(&mut *port, true)?;
+    eprintln!("Looking for satellites, up to two minutes");
+    let mut result = Err("No position. GPS needs its own antenna and open sky.".into());
+    for _ in 0..60 {
+        if stopped
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+        {
+            result = Err("Stopped".into());
+            break;
+        }
+        match phone::gps_read(&mut *port) {
+            Ok(None) => {}
+            Ok(Some(position)) => {
+                result = Ok(format!("{position}\n{}", position.time));
+                break;
+            }
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    phone::gps_power(&mut *port, false)?;
+    result
 }
 
 fn connect(apn: &str) -> Result<String, String> {

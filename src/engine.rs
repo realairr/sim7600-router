@@ -3,7 +3,9 @@
 use crate::{
     Link, Links,
     config::{self, Config},
-    failover, modem, os, probe,
+    failover, modem, os,
+    phone::{self, Call, CallState, Position, Sms},
+    probe,
     usage::{self, Usage},
 };
 use std::{
@@ -17,6 +19,9 @@ const TICK: Duration = Duration::from_secs(2);
 /// The primary connection is tested on every second tick.
 const PROBE_TICKS: u32 = 2;
 const STATUS_TICKS: u32 = 5;
+const CALL_TICKS: u32 = 2;
+/// A caller should not wait seconds for the sound.
+const CALL_TICK: Duration = Duration::from_millis(400);
 const SAVE_TICKS: u32 = 15;
 /// Days in the usage chart.
 const CHART_DAYS: usize = 30;
@@ -32,8 +37,21 @@ pub enum Command {
     UsbMode(u16),
     AutoUsb(bool),
     Tray(bool),
-    /// Gigabytes, zero for none, and the day the plan starts again.
-    Limit(u32, u8),
+    /// Gigabytes, zero for none, and when the plan starts again.
+    Plan(u32, usage::Plan),
+    /// Bytes the carrier already counted in this period.
+    Used(u64),
+    /// Asks the carrier and remembers the code.
+    Ussd(String),
+    SendSms(String, String),
+    DeleteSms(Vec<u32>),
+    SmsSeen,
+    Gps(bool),
+    Dial(String),
+    Answer,
+    HangUp,
+    Tone(char),
+    Mute(bool),
     Folder(PathBuf),
     Hotspot(Option<(String, String)>),
     Quit,
@@ -57,6 +75,14 @@ pub struct Snapshot {
     /// Daily totals, today last.
     pub days: Vec<u64>,
     pub config: Config,
+    /// None until the SIM memory was read.
+    pub sms: Option<Vec<Sms>>,
+    /// What the carrier answered.
+    pub reply: String,
+    /// Outer None while GPS is off, inner None without a fix.
+    pub gps: Option<Option<Position>>,
+    pub call: Option<Call>,
+    pub muted: bool,
     /// LTE was chosen by hand and stays on.
     pub manual: bool,
     /// Failover waits for the primary to return.
@@ -77,6 +103,10 @@ pub trait System: Send + 'static {
     fn status(&mut self) -> Result<modem::Status, String>;
     fn usb_mode(&mut self) -> Option<u16>;
     fn set_usb_mode(&mut self, mode: u16) -> Result<(), String>;
+    /// The AT channel, for messages, calls and position.
+    fn phone(&mut self) -> Result<Box<dyn modem::Port>, String> {
+        Err("No modem.".into())
+    }
     fn wait(&mut self) {
         thread::sleep(Duration::from_secs(1));
     }
@@ -114,6 +144,10 @@ impl System for Real {
         os::serial_free()?;
         modem::set_usb_mode(mode)
     }
+    fn phone(&mut self) -> Result<Box<dyn modem::Port>, String> {
+        os::serial_free()?;
+        modem::find()
+    }
 }
 
 pub struct Engine<S> {
@@ -133,6 +167,10 @@ pub struct Engine<S> {
     unsaved: bool,
     counters: Option<(u64, u64, Instant)>,
     hotspot: Option<(String, String)>,
+    #[cfg(feature = "calls")]
+    sound: Option<crate::audio::Bridge>,
+    /// Sound failed in this call, so do not try again.
+    silent: bool,
     ticks: u32,
     pub state: Snapshot,
 }
@@ -155,6 +193,9 @@ impl<S: System> Engine<S> {
             unsaved: false,
             counters: None,
             hotspot: None,
+            #[cfg(feature = "calls")]
+            sound: None,
+            silent: false,
             ticks: 0,
         }
     }
@@ -175,7 +216,10 @@ impl<S: System> Engine<S> {
         }
         let mut next = Instant::now();
         loop {
-            let wait = next.saturating_duration_since(Instant::now());
+            let mut wait = next.saturating_duration_since(Instant::now());
+            if self.state.call.is_some() {
+                wait = wait.min(CALL_TICK);
+            }
             match commands.recv_timeout(wait) {
                 Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(command) => {
@@ -185,12 +229,17 @@ impl<S: System> Engine<S> {
                     self.state.busy = "";
                     self.refresh();
                 }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < next => self.read_call(),
                 Err(RecvTimeoutError::Timeout) => {
                     self.tick(&mut publish);
                     next = Instant::now() + TICK;
                 }
             }
             publish(&self.state);
+        }
+        if self.state.call.is_some() || self.state.gps.is_some() {
+            let _ = self.hang_up();
+            let _ = self.gps(false);
         }
         if self.manual || self.policy.active() {
             let _ = self.system.down();
@@ -223,6 +272,11 @@ impl<S: System> Engine<S> {
                 return;
             }
             self.read_modem();
+            self.read_sms();
+            self.read_gps();
+        }
+        if self.ticks.is_multiple_of(CALL_TICKS) {
+            self.read_call();
         }
         if self.over_limit()
             && links
@@ -238,6 +292,142 @@ impl<S: System> Engine<S> {
         if probe_due && let Some(links) = links {
             self.check_primary(&links, publish);
         }
+    }
+
+    fn sim_ready(&self) -> bool {
+        self.state
+            .modem
+            .as_ref()
+            .is_some_and(|modem| modem.radio && modem.sim == "READY")
+    }
+
+    fn read_sms(&mut self) {
+        if !self.sim_ready() {
+            self.state.sms = None;
+            return;
+        }
+        // The next round tries again, and a real problem shows as the modem status.
+        let Ok(mut list) = self
+            .system
+            .phone()
+            .and_then(|mut port| phone::sms_list(&mut *port))
+        else {
+            return;
+        };
+        // Reading marks a message as read in the SIM, so remember what was new.
+        let old = self.state.sms.take();
+        for sms in &mut list {
+            let known = old
+                .iter()
+                .flatten()
+                .find(|old| old.places == sms.places && old.date == sms.date);
+            if sms.unread && known.is_none() {
+                self.state.message = format!("New message from {}.", sms.from);
+            }
+            sms.unread |= known.is_some_and(|old| old.unread);
+        }
+        self.state.sms = Some(list);
+    }
+
+    fn gps(&mut self, on: bool) -> Result<(), String> {
+        phone::gps_power(&mut *self.system.phone()?, on)?;
+        self.state.gps = on.then_some(None);
+        Ok(())
+    }
+
+    fn read_gps(&mut self) {
+        if self.state.gps.is_some()
+            && let Ok(position) = self
+                .system
+                .phone()
+                .and_then(|mut port| phone::gps_read(&mut *port))
+        {
+            self.state.gps = Some(position);
+        }
+    }
+
+    fn read_call(&mut self) {
+        if self.state.call.is_none() && !self.sim_ready() {
+            return;
+        }
+        let Ok(mut port) = self.system.phone() else {
+            // An unplugged modem ends the call. A busy port may recover.
+            if self.system.usb_mode().is_none() {
+                self.end_call();
+            }
+            return;
+        };
+        let Ok(call) = phone::call(&mut *port) else {
+            return;
+        };
+        let Some(call) = call else {
+            if self.state.call.is_some() {
+                self.end_call();
+                let _ = phone::sound(&mut *port, false);
+                self.state.message = "The call ended.".into();
+            }
+            return;
+        };
+        if self.state.call.is_none() && call.state == CallState::Incoming {
+            self.state.message = format!("{} is calling.", call.number);
+        }
+        let talking = matches!(call.state, CallState::Active | CallState::Ringing);
+        let active = call.state == CallState::Active;
+        self.state.call = Some(call);
+        if talking {
+            self.start_sound(&mut *port, active);
+        }
+    }
+
+    /// The network may offer the ringing tone early. Only a failure in a running
+    /// call is final.
+    #[cfg(feature = "calls")]
+    fn start_sound(&mut self, port: &mut dyn modem::Port, active: bool) {
+        if self.sound.as_ref().is_some_and(|sound| !sound.alive()) {
+            self.sound = None;
+            self.silent = true;
+            self.state.message = "The modem's sound port stopped.".into();
+        }
+        if self.sound.is_some() || self.silent {
+            return;
+        }
+        let bridge = phone::sound(port, true)
+            .and_then(|()| modem::sound_port())
+            .and_then(crate::audio::Bridge::start);
+        match bridge {
+            Ok(bridge) => {
+                bridge.mute(self.state.muted);
+                self.sound = Some(bridge);
+            }
+            Err(error) if active => {
+                self.silent = true;
+                self.state.message = format!("The call has no sound: {error}");
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[cfg(not(feature = "calls"))]
+    fn start_sound(&mut self, _: &mut dyn modem::Port, _: bool) {}
+
+    fn end_call(&mut self) {
+        #[cfg(feature = "calls")]
+        {
+            self.sound = None;
+        }
+        self.silent = false;
+        self.state.call = None;
+        self.state.muted = false;
+    }
+
+    fn hang_up(&mut self) -> Result<(), String> {
+        if self.state.call.is_some() {
+            let mut port = self.system.phone()?;
+            phone::hang_up(&mut *port)?;
+            self.end_call();
+            let _ = phone::sound(&mut *port, false);
+        }
+        Ok(())
     }
 
     /// Puts the modem in network card mode. True when it is restarting.
@@ -348,7 +538,7 @@ impl<S: System> Engine<S> {
         }
         if let Some(usage) = &self.usage {
             let today = usage::today();
-            self.state.period = usage.since(usage::period_start(today, self.config.reset_day));
+            self.state.period = self.config.used(usage, today);
             self.state.days = usage.last(today, CHART_DAYS);
         }
         if self.hotspot.is_some() {
@@ -486,8 +676,12 @@ impl<S: System> Engine<S> {
     }
 
     fn handle(&mut self, command: Command) {
-        let result = self.apply(command);
-        self.state.message = result.unwrap_or_else(|error| error);
+        // A command without its own result keeps what it reported on the way.
+        self.state.message.clear();
+        let result = self.apply(command).unwrap_or_else(|error| error);
+        if !result.is_empty() {
+            self.state.message = result;
+        }
     }
 
     fn apply(&mut self, command: Command) -> Result<String, String> {
@@ -563,14 +757,76 @@ impl<S: System> Engine<S> {
                 self.save_config()?;
                 Ok(String::new())
             }
-            Command::Limit(limit, reset_day) => {
-                if !(1..=31).contains(&reset_day) {
-                    return Err("The reset day is a day of the month, 1 to 31.".into());
-                }
+            Command::Plan(limit, plan) => {
                 self.config.limit = limit;
-                self.config.reset_day = reset_day;
+                self.config.plan = plan;
                 self.save_config()?;
                 Ok("Data plan saved.".into())
+            }
+            Command::Used(bytes) => {
+                let usage = self
+                    .usage
+                    .as_ref()
+                    .ok_or("The data usage file is not readable.")?;
+                self.config.set_used(usage, usage::today(), bytes);
+                self.save_config()?;
+                Ok("Data usage corrected.".into())
+            }
+            Command::Ussd(code) => {
+                self.state.reply = phone::ussd(&mut *self.system.phone()?, &code)?;
+                self.config.code = code;
+                self.save_config()?;
+                Ok(String::new())
+            }
+            Command::SendSms(number, text) => {
+                phone::sms_send(&mut *self.system.phone()?, &number, &text)?;
+                Ok(format!("Message sent to {}.", phone::clean_number(&number)))
+            }
+            Command::DeleteSms(places) => {
+                phone::sms_delete(&mut *self.system.phone()?, &places)?;
+                self.read_sms();
+                Ok("Message deleted.".into())
+            }
+            Command::SmsSeen => {
+                for sms in self.state.sms.iter_mut().flatten() {
+                    sms.unread = false;
+                }
+                Ok(String::new())
+            }
+            Command::Gps(on) => {
+                self.gps(on)?;
+                Ok(String::new())
+            }
+            Command::Dial(number) => {
+                if self.state.call.is_some() {
+                    return Err("End the current call first.".into());
+                }
+                phone::dial(&mut *self.system.phone()?, &number)?;
+                // The network lists the call a moment later.
+                self.system.wait();
+                self.read_call();
+                Ok(String::new())
+            }
+            Command::Answer => {
+                phone::answer(&mut *self.system.phone()?)?;
+                self.read_call();
+                Ok(String::new())
+            }
+            Command::HangUp => {
+                self.hang_up()?;
+                Ok("The call ended.".into())
+            }
+            Command::Tone(key) => {
+                phone::tone(&mut *self.system.phone()?, key)?;
+                Ok(String::new())
+            }
+            Command::Mute(on) => {
+                #[cfg(feature = "calls")]
+                if let Some(sound) = &self.sound {
+                    sound.mute(on);
+                }
+                self.state.muted = on;
+                Ok(String::new())
             }
             Command::Folder(path) => {
                 self.save_usage();
@@ -606,6 +862,9 @@ fn busy(command: &Command) -> &'static str {
         Command::Connect => "Connecting 4G",
         Command::Disconnect => "Disconnecting 4G",
         Command::Hotspot(Some(_)) => "Starting hotspot",
+        Command::Ussd(_) => "Asking the carrier",
+        Command::SendSms(..) => "Sending the message",
+        Command::Dial(_) => "Calling",
         _ => "Working",
     }
 }
@@ -645,6 +904,7 @@ mod tests {
         no_sim: bool,
         mode: Option<u16>,
         received: u64,
+        answers: std::collections::VecDeque<&'static [u8]>,
         log: Vec<&'static str>,
     }
 
@@ -700,6 +960,10 @@ mod tests {
                 .push(if mode == modem::QMI { "qmi" } else { "card" });
             self.mode = Some(mode);
             Ok(())
+        }
+        fn phone(&mut self) -> Result<Box<dyn modem::Port>, String> {
+            let answer = self.answers.pop_front().ok_or("no answer")?;
+            Ok(Box::new(modem::tests::Fake::new(answer)))
         }
         fn wait(&mut self) {}
     }
@@ -842,9 +1106,37 @@ mod tests {
     }
 
     #[test]
+    fn keeps_new_messages_marked_and_follows_a_call() {
+        const NEW: &[u8] = b"OK\r\n+CMGL: 4,0,,26\r\n07917283010010F5040BC87238880900F10000993092516195800AE8329BFD4697D9EC37\r\nOK\r\n";
+        const READ: &[u8] = b"OK\r\n+CMGL: 4,1,,26\r\n07917283010010F5040BC87238880900F10000993092516195800AE8329BFD4697D9EC37\r\nOK\r\n";
+        let mut e = engine(online());
+        e.state.modem = Some(modem::Status {
+            radio: true,
+            sim: "READY".into(),
+            ..Default::default()
+        });
+        e.system.answers.extend([NEW, READ]);
+        e.read_sms();
+        assert!(e.state.message.contains("27838890001"));
+        e.read_sms();
+        assert!(e.state.sms.as_ref().unwrap()[0].unread);
+        e.handle(Command::SmsSeen);
+        assert!(!e.state.sms.as_ref().unwrap()[0].unread);
+
+        e.system.answers.extend([
+            b"+CLCC: 1,1,4,0,0,\"+48123\",145\r\nOK\r\n".as_slice(),
+            b"OK\r\nOK\r\n",
+        ]);
+        e.read_call();
+        assert_eq!(e.state.call.as_ref().unwrap().state, CallState::Incoming);
+        e.read_call();
+        assert_eq!(e.state.call, None);
+    }
+
+    #[test]
     fn stops_at_the_data_limit() {
         let mut e = engine(online());
-        e.handle(Command::Limit(1, 1));
+        e.handle(Command::Plan(1, usage::Plan::Monthly(1)));
         e.handle(Command::Connect);
         probes(&mut e, 1);
         assert_eq!(e.system.log, ["up"]);
@@ -855,7 +1147,7 @@ mod tests {
         e.system.primary_ok = false;
         probes(&mut e, 5);
         assert_eq!(e.system.log, ["up", "down"]);
-        e.handle(Command::Limit(2, 1));
+        e.handle(Command::Plan(2, usage::Plan::Monthly(1)));
         assert!(e.apply(Command::Connect).is_ok());
     }
 

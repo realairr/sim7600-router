@@ -1,4 +1,7 @@
-use crate::modem;
+use crate::{
+    modem,
+    usage::{Date, Plan, parse_date, show_date},
+};
 use std::{
     fs,
     io::{self, Write},
@@ -13,8 +16,11 @@ pub struct Config {
     pub ssid: String,
     /// Monthly limit in GB. Zero means none.
     pub limit: u32,
-    /// Day of the month when the data plan starts again.
-    pub reset_day: u8,
+    pub plan: Plan,
+    /// Bytes used outside this program, for the period that starts on the date.
+    pub correction: Option<(Date, i64)>,
+    /// Code that asks the carrier for the balance.
+    pub code: String,
     /// Use the network card mode while the program runs.
     pub auto_usb: bool,
     /// The USB mode to return to. It survives a crash.
@@ -30,7 +36,9 @@ impl Default for Config {
             failover: true,
             ssid: "SIM7600".into(),
             limit: 0,
-            reset_day: 1,
+            plan: Plan::Monthly(1),
+            correction: None,
+            code: "*100#".into(),
             auto_usb: true,
             restore_usb: None,
             tray: true,
@@ -146,9 +154,13 @@ impl Config {
                 "failover" => config.failover = value != "off",
                 "ssid" => config.ssid = value.into(),
                 "limit_gb" => config.limit = value.parse().unwrap_or(0),
-                "reset_day" => {
-                    config.reset_day = value.parse().unwrap_or(1).clamp(1, 31);
+                "plan" => config.plan = Plan::parse(value).unwrap_or(config.plan),
+                "correction" => {
+                    config.correction = value
+                        .split_once(' ')
+                        .and_then(|(date, bytes)| Some((parse_date(date)?, bytes.parse().ok()?)));
                 }
+                "code" if crate::phone::valid_code(value) => config.code = value.into(),
                 "auto_usb" => config.auto_usb = value != "off",
                 "restore_usb" => {
                     config.restore_usb = u16::from_str_radix(value, 16)
@@ -164,12 +176,18 @@ impl Config {
 
     fn text(&self) -> String {
         format!(
-            "apn={}\nfailover={}\nssid={}\nlimit_gb={}\nreset_day={}\nauto_usb={}\nrestore_usb={}\ntray={}\n",
+            "apn={}\nfailover={}\nssid={}\nlimit_gb={}\nplan={}\ncorrection={}\ncode={}\nauto_usb={}\nrestore_usb={}\ntray={}\n",
             self.apn,
             on(self.failover),
             self.ssid,
             self.limit,
-            self.reset_day,
+            self.plan,
+            self.correction
+                .map_or(String::new(), |(date, bytes)| format!(
+                    "{} {bytes}",
+                    show_date(date)
+                )),
+            self.code,
             on(self.auto_usb),
             self.restore_usb
                 .map_or(String::new(), |mode| format!("{mode:x}")),
@@ -184,6 +202,24 @@ impl Config {
             replace(&dir.join("config"), self.text().as_bytes())
         };
         write().map_err(|e| format!("Could not save settings: {e}"))
+    }
+}
+
+impl Config {
+    /// Bytes used in the current plan period.
+    pub fn used(&self, usage: &crate::usage::Usage, today: Date) -> u64 {
+        let start = self.plan.start(today);
+        let correction = self
+            .correction
+            .filter(|(date, _)| *date == start)
+            .map_or(0, |(_, bytes)| bytes);
+        usage.since(start).saturating_add_signed(correction)
+    }
+
+    /// Makes the total match what the carrier says. It lasts until the plan renews.
+    pub fn set_used(&mut self, usage: &crate::usage::Usage, today: Date, bytes: u64) {
+        let start = self.plan.start(today);
+        self.correction = Some((start, bytes as i64 - usage.since(start) as i64));
     }
 }
 
@@ -212,14 +248,16 @@ fn settings_round_trip_and_ignore_a_bad_apn() {
         failover: false,
         ssid: "a=b c".into(),
         limit: 50,
-        reset_day: 5,
+        plan: Plan::Days(30, (2026, 12, 5)),
+        correction: Some(((2026, 12, 5), -7)),
+        code: "*101#".into(),
         auto_usb: false,
         restore_usb: Some(modem::QMI),
         tray: false,
     };
     assert_eq!(Config::parse(&config.text()), config);
     assert_eq!(
-        Config::parse("apn=x\";AT\nnonsense\nrestore_usb=1234\nreset_day=0"),
+        Config::parse("apn=x\";AT\nnonsense\nrestore_usb=1234\nplan=0\ncode=x"),
         Config::default()
     );
 }
@@ -263,4 +301,17 @@ fn moves_the_data_and_never_overwrites() {
     assert!(move_files(&old, &old, &new).is_err());
     assert_eq!(fs::read_to_string(new.join("usage.csv")).unwrap(), "first");
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_correction_ends_with_its_period() {
+    let mut usage = crate::usage::Usage::default();
+    let mut config = Config::default();
+    usage.add((2026, 12, 3), 100, 0);
+    config.set_used(&usage, (2026, 12, 10), 40);
+    assert_eq!(config.used(&usage, (2026, 12, 10)), 40);
+    usage.add((2026, 12, 11), 5, 0);
+    assert_eq!(config.used(&usage, (2026, 12, 11)), 45);
+    usage.add((2027, 1, 1), 9, 0);
+    assert_eq!(config.used(&usage, (2027, 1, 1)), 9);
 }

@@ -1,8 +1,12 @@
+#[cfg(feature = "calls")]
+pub mod audio;
 pub mod config;
 pub mod engine;
 pub mod failover;
 pub mod modem;
 pub mod monitor;
+pub mod pdu;
+pub mod phone;
 pub mod probe;
 pub mod usage;
 

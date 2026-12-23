@@ -18,12 +18,15 @@ path = "src/desktop.rs"
 required-features = ["desktop"]
 
 [features]
-default = ["desktop"]
+default = ["desktop", "calls"]
+# Call audio needs the ALSA headers to build on Linux.
+calls = ["dep:cpal"]
 desktop = ["dep:iced", "dep:rfd", "dep:tray-icon"]
 
 [dependencies]
 ctrlc = { version = "3.5", features = ["termination"] }
 iced = { version = "0.13.1", optional = true, default-features = false, features = ["tiny-skia", "fira-sans", "tokio"] }
+cpal = { version = "0.18", optional = true }
 dirs = "6"
 nusb = "0.2.10"
 serialport = { version = "4.10", default-features = false, features = ["usbportinfo-interface"] }

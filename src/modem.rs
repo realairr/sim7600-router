@@ -60,20 +60,8 @@ pub fn ports() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-// Only return the requested field. Unsolicited modem messages can contain private data.
-fn query(
-    port: &mut (impl Read + Write + ?Sized),
-    command: &str,
-    prefix: &str,
-) -> io::Result<String> {
-    write!(port, "{command}\r")?;
-    let deadline = Instant::now()
-        + Duration::from_secs(if command.starts_with("AT+CFUN=") {
-            15
-        } else {
-            4
-        });
-    let mut field = prefix.is_empty().then(String::new);
+/// One line without its ending. Skips empty lines.
+pub(crate) fn read_line(port: &mut (impl Read + ?Sized), deadline: Instant) -> io::Result<String> {
     let mut line = Vec::new();
     while Instant::now() < deadline {
         let mut byte = [0];
@@ -88,18 +76,69 @@ fn query(
             line.push(byte[0]);
             continue;
         }
-        let value = String::from_utf8_lossy(&line);
-        let value = value.trim();
+        let text = String::from_utf8_lossy(&line).trim().to_owned();
+        if !text.is_empty() {
+            return Ok(text);
+        }
+        line.clear();
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "AT response timed out",
+    ))
+}
+
+fn is_error(line: &str) -> bool {
+    line == "ERROR" || line.starts_with("+CME ERROR:") || line.starts_with("+CMS ERROR:")
+}
+
+/// Every line of the answer, with whatever the modem adds on its own.
+pub(crate) fn lines(
+    port: &mut (impl Read + Write + ?Sized),
+    command: &str,
+    seconds: u64,
+) -> io::Result<Vec<String>> {
+    write!(port, "{command}\r")?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut answer = Vec::new();
+    loop {
+        let line = read_line(port, deadline)?;
+        if line == "OK" {
+            return Ok(answer);
+        }
+        if is_error(&line) {
+            return Err(io::Error::other(line));
+        }
+        answer.push(line);
+    }
+}
+
+// Only return the requested field. Unsolicited modem messages can contain private data.
+pub(crate) fn query(
+    port: &mut (impl Read + Write + ?Sized),
+    command: &str,
+    prefix: &str,
+) -> io::Result<String> {
+    write!(port, "{command}\r")?;
+    let slow = ["AT+CFUN=", "ATD", "ATA", "AT+CHUP"];
+    let seconds = if slow.iter().any(|slow| command.starts_with(slow)) {
+        15
+    } else {
+        4
+    };
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut field = prefix.is_empty().then(String::new);
+    loop {
+        let value = read_line(port, deadline)?;
         if value == "OK" {
             return field.ok_or_else(|| io::Error::other("Missing AT field"));
         }
         // The SIM7600G-H reports a missing card before the final OK for CFUN=1.
-        if command == "AT+CFUN=1" && missing_sim(value) {
-            line.clear();
+        if command == "AT+CFUN=1" && missing_sim(&value) {
             continue;
         }
-        if value == "ERROR" || value.starts_with("+CME ERROR:") {
-            return Err(io::Error::other(value.to_owned()));
+        if is_error(&value) {
+            return Err(io::Error::other(value));
         }
         if !prefix.is_empty()
             && let Some(data) = value.strip_prefix(prefix)
@@ -109,12 +148,7 @@ fn query(
                 field = Some(data.to_owned());
             }
         }
-        line.clear();
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "AT response timed out",
-    ))
 }
 
 fn open(name: &str) -> Result<Box<dyn Port>, String> {
@@ -134,9 +168,32 @@ fn open(name: &str) -> Result<Box<dyn Port>, String> {
     Ok(Box::new(port))
 }
 
+/// The sound of a call, two interfaces after the AT channel.
+#[cfg(not(target_os = "macos"))]
+pub fn sound_port() -> Result<Box<dyn Port>, String> {
+    serialport::available_ports()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find_map(|port| match port.port_type {
+            SerialPortType::UsbPort(info)
+                if info.vid == VENDOR && info.interface == Some(at_interface(info.pid) + 2) =>
+            {
+                Some(port.port_name)
+            }
+            _ => None,
+        })
+        .ok_or("The modem has no sound port.".into())
+        .and_then(|name| open(&name))
+}
+
+#[cfg(target_os = "macos")]
+pub fn sound_port() -> Result<Box<dyn Port>, String> {
+    open_usb(2)
+}
+
 /// Finds the AT port by USB ID, then makes it prove itself.
 #[cfg(not(target_os = "macos"))]
-fn find() -> Result<Box<dyn Port>, String> {
+pub fn find() -> Result<Box<dyn Port>, String> {
     let mut ports: Vec<_> = serialport::available_ports()
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -183,7 +240,15 @@ fn find() -> Result<Box<dyn Port>, String> {
 
 /// macOS creates no serial device for this modem, so talk to its USB endpoints.
 #[cfg(target_os = "macos")]
-fn find() -> Result<Box<dyn Port>, String> {
+pub fn find() -> Result<Box<dyn Port>, String> {
+    let mut port = open_usb(0)?;
+    query(&mut *port, "AT", "").map_err(|e| format!("The modem does not answer: {e}"))?;
+    Ok(port)
+}
+
+/// Counts interfaces from the AT channel.
+#[cfg(target_os = "macos")]
+fn open_usb(offset: u8) -> Result<Box<dyn Port>, String> {
     use nusb::{
         MaybeFuture,
         descriptors::TransferType,
@@ -211,7 +276,7 @@ fn find() -> Result<Box<dyn Port>, String> {
         .map_err(|e| e.to_string())?
         .find(|device| device.vendor_id() == VENDOR)
         .ok_or("No modem. Connect the SIM7600 over USB.")?;
-    let number = at_interface(info.product_id());
+    let number = at_interface(info.product_id()) + offset;
     let usb = |e: String| format!("The modem's USB port is not available: {e}");
     let device = info.open().wait().map_err(|e| usb(e.to_string()))?;
     let interface = device
@@ -252,9 +317,7 @@ fn find() -> Result<Box<dyn Port>, String> {
         .map_err(|e| usb(e.to_string()))?
         .writer(512)
         .with_write_timeout(Duration::from_secs(2));
-    let mut port: Box<dyn Port> = Box::new(Usb(reader, writer));
-    query(&mut *port, "AT", "").map_err(|e| format!("The modem does not answer: {e}"))?;
-    Ok(port)
+    Ok(Box::new(Usb(reader, writer)))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -291,7 +354,7 @@ impl Status {
         match self.sim.as_str() {
             "READY" | "" => None,
             "not inserted" => Some("No SIM card in the modem.".into()),
-            "SIM PIN" => Some("The SIM needs its PIN. Enter it in Settings.".into()),
+            "SIM PIN" => Some("The SIM needs its PIN. Enter it under SIM and network.".into()),
             "SIM PUK" => Some("The SIM is locked. Put it in a phone and enter the PUK.".into()),
             other => Some(format!("The SIM is not ready: {other}.")),
         }
@@ -535,9 +598,14 @@ fn probe_radio(port: &mut (impl Port + ?Sized), wait: impl FnOnce()) -> Result<S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    struct Fake(&'static [u8], Vec<u8>);
+    pub(crate) struct Fake(&'static [u8], pub(crate) Vec<u8>);
+    impl Fake {
+        pub(crate) fn new(answer: &'static [u8]) -> Self {
+            Self(answer, vec![])
+        }
+    }
     impl Read for Fake {
         fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
             self.0.read(b)

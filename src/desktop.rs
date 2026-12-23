@@ -19,6 +19,9 @@ use sim7600_router::{
     config::{self, Config},
     engine::{self, Command, Snapshot},
     modem::{self, Network},
+    pdu,
+    phone::CallState,
+    usage::{self, Plan},
 };
 use std::{collections::VecDeque, fs, path::PathBuf, sync::mpsc::Sender, thread::JoinHandle};
 
@@ -84,6 +87,12 @@ enum Message {
     Page(Page),
     Advanced,
     SavePlan,
+    ByDays(bool),
+    SetUsed,
+    Reply(String),
+    Delete(Option<Vec<u32>>),
+    Key(char),
+    Copy(String),
     PickFolder,
     Folder(Option<PathBuf>),
     Send(Command),
@@ -101,6 +110,9 @@ enum Page {
     Hotspot,
     Data,
     Settings,
+    Messages,
+    Calls,
+    Gps,
     Network,
     Usb,
 }
@@ -113,6 +125,13 @@ enum Field {
     Password,
     Limit,
     ResetDay,
+    PlanDays,
+    PlanStart,
+    Used,
+    Code,
+    To,
+    Text,
+    Number,
 }
 
 struct App {
@@ -130,6 +149,17 @@ struct App {
     password: String,
     limit: String,
     reset_day: String,
+    /// The plan lasts a number of days instead of a month.
+    by_days: bool,
+    plan_days: String,
+    plan_start: String,
+    used: String,
+    code: String,
+    to: String,
+    text: String,
+    number: String,
+    /// The message that waits for a second click.
+    delete: Option<Vec<u32>>,
     advanced: bool,
     /// Bytes per second, one point for every engine tick.
     speeds: VecDeque<u64>,
@@ -147,13 +177,15 @@ impl App {
         if let Some((name, secret)) = sim7600_router::os::hotspot_saved() {
             (ssid, password) = (name, secret);
         }
-        let (limit, reset_day) = (
-            match config.limit {
-                0 => String::new(),
-                limit => limit.to_string(),
-            },
-            config.reset_day.to_string(),
-        );
+        let limit = match config.limit {
+            0 => String::new(),
+            limit => limit.to_string(),
+        };
+        let (by_days, reset_day, plan_days, plan_start) = match config.plan {
+            Plan::Monthly(day) => (false, day, 30, usage::today()),
+            Plan::Days(days, start) => (true, 1, days, start),
+        };
+        let code = config.code.clone();
         // Start at login is on by default. Without administrator rights the
         // first run cannot set it, so the next one tries again.
         let mut note = String::new();
@@ -191,7 +223,16 @@ impl App {
             ssid,
             password,
             limit,
-            reset_day,
+            reset_day: reset_day.to_string(),
+            by_days,
+            plan_days: plan_days.to_string(),
+            plan_start: usage::show_date(plan_start),
+            used: String::new(),
+            code,
+            to: String::new(),
+            text: String::new(),
+            number: String::new(),
+            delete: None,
             advanced: false,
             speeds: VecDeque::new(),
             usb_mode: None,
@@ -227,7 +268,15 @@ impl App {
         }
         match message {
             Message::State(state) => {
+                let rang = self.incoming();
                 self.state = *state;
+                // Keep the text when sending failed.
+                if self.state.message.starts_with("Message sent") {
+                    self.text.clear();
+                }
+                if self.page == Page::Messages && self.window.is_some() && self.unread() > 0 {
+                    let _ = self.commands.send(Command::SmsSeen);
+                }
                 if self.speeds.len() == SPEED_POINTS {
                     self.speeds.pop_front();
                 }
@@ -235,6 +284,10 @@ impl App {
                     .push_back(self.state.speed.0 + self.state.speed.1);
                 if let Some(tray) = &mut self.tray {
                     tray.show(self.state.lte);
+                }
+                if self.incoming() && !rang {
+                    (self.page, self.advanced) = (Page::Calls, true);
+                    return self.update(Message::Show);
                 }
             }
             Message::Tray(id) => match id.as_str() {
@@ -272,11 +325,30 @@ impl App {
                 } else {
                     limit.parse()
                 };
-                match (limit, self.reset_day.trim().parse()) {
-                    (Ok(limit), Ok(day)) => self.send(Command::Limit(limit, day)),
-                    _ => self.note = "Use whole numbers for the limit and the day.".into(),
+                match (limit, Plan::parse(&self.plan_text())) {
+                    (Ok(limit), Some(plan)) => self.send(Command::Plan(limit, plan)),
+                    (Err(_), _) => self.note = "The limit is a whole number of GB.".into(),
+                    _ => self.note = "Use a day from 1 to 31, or a date like 2026-12-05.".into(),
                 }
             }
+            Message::ByDays(on) => self.by_days = on,
+            Message::SetUsed => match usage::parse_gb(&self.used) {
+                Some(bytes) => {
+                    self.used.clear();
+                    self.send(Command::Used(bytes));
+                }
+                None => self.note = "Enter the used data in GB, for example 12.5.".into(),
+            },
+            Message::Reply(number) => self.to = number,
+            Message::Delete(places) => self.delete = places,
+            Message::Key(key) => {
+                if self.state.call.is_some() {
+                    self.send(Command::Tone(key));
+                } else {
+                    self.number.push(key);
+                }
+            }
+            Message::Copy(text) => return iced::clipboard::write(text),
             Message::PickFolder => {
                 let mut dialog = rfd::AsyncFileDialog::new();
                 if let Some(dir) = config::dir() {
@@ -293,6 +365,7 @@ impl App {
             }
             Message::Send(command) => {
                 self.usb_mode = None;
+                self.delete = None;
                 self.send(command);
             }
             Message::Edit(field, value) => {
@@ -303,6 +376,13 @@ impl App {
                     Field::Password => &mut self.password,
                     Field::Limit => &mut self.limit,
                     Field::ResetDay => &mut self.reset_day,
+                    Field::PlanDays => &mut self.plan_days,
+                    Field::PlanStart => &mut self.plan_start,
+                    Field::Used => &mut self.used,
+                    Field::Code => &mut self.code,
+                    Field::To => &mut self.to,
+                    Field::Text => &mut self.text,
+                    Field::Number => &mut self.number,
                 } = value;
             }
             Message::SaveApn => self.send(Command::Apn(self.apn.trim().into())),
@@ -337,6 +417,29 @@ impl App {
         Task::none()
     }
 
+    fn plan_text(&self) -> String {
+        if self.by_days {
+            format!("{} {}", self.plan_days.trim(), self.plan_start.trim())
+        } else {
+            self.reset_day.trim().into()
+        }
+    }
+
+    fn unread(&self) -> usize {
+        let list = self.state.sms.iter().flatten();
+        list.filter(|sms| sms.unread).count()
+    }
+
+    fn incoming(&self) -> bool {
+        let call = self.state.call.as_ref();
+        call.is_some_and(|call| call.state == CallState::Incoming)
+    }
+
+    fn sim_ready(&self) -> bool {
+        let modem = self.state.modem.as_ref();
+        modem.is_some_and(|modem| modem.radio && modem.sim == "READY")
+    }
+
     fn toggle(&self) -> Command {
         if self.state.lte {
             Command::Disconnect
@@ -346,15 +449,20 @@ impl App {
     }
 
     fn view(&self, _: window::Id) -> Element<'_, Message> {
-        let item = |label: &'static str, indent: u16, selected, message| {
+        let item = |label: String, indent: u16, selected, message| {
             button(text(label))
                 .width(Fill)
                 .padding(iced::Padding::from([7, 10]).left(10 + indent))
                 .style(move |_, status| flat(selected, status))
                 .on_press(message)
         };
-        let page =
-            |page, label, indent| item(label, indent, self.page == page, Message::Page(page));
+        let page = |page, label: &str, indent| {
+            item(label.into(), indent, self.page == page, Message::Page(page))
+        };
+        let messages = match self.unread() {
+            0 => String::new(),
+            count => format!(" ({count})"),
+        };
         let mut menu = column![
             page(Page::Connection, "Connection", 0),
             page(Page::Hotspot, "Hotspot", 0),
@@ -362,9 +470,9 @@ impl App {
             page(Page::Settings, "Settings", 0),
             item(
                 if self.advanced {
-                    "Advanced  -"
+                    "Advanced  -".into()
                 } else {
-                    "Advanced  +"
+                    format!("Advanced{messages}  +")
                 },
                 0,
                 false,
@@ -374,6 +482,9 @@ impl App {
         .spacing(3);
         if self.advanced {
             menu = menu
+                .push(page(Page::Messages, &format!("Messages{messages}"), 12))
+                .push(page(Page::Calls, "Calls", 12))
+                .push(page(Page::Gps, "GPS", 12))
                 .push(page(Page::Network, "SIM and network", 12))
                 .push(page(Page::Usb, "USB mode", 12));
         }
@@ -382,6 +493,9 @@ impl App {
             Page::Hotspot => self.hotspot(),
             Page::Data => self.data(),
             Page::Settings => self.settings(),
+            Page::Messages => self.messages(),
+            Page::Calls => self.calls(),
+            Page::Gps => self.gps(),
             Page::Network => self.network(),
             Page::Usb => self.usb(),
         };
@@ -399,7 +513,9 @@ impl App {
                 .padding(8)
                 .style(|_| container::background(SIDE)),
             column![
-                scrollable(page.spacing(10).width(Fill)).height(Fill),
+                scrollable(page.spacing(10).width(Fill))
+                    .spacing(6)
+                    .height(Fill),
                 text(message).size(12).color(DIM),
             ]
             .spacing(10)
@@ -640,23 +756,80 @@ impl App {
             }
             plan = plan.push(bar);
         }
-        plan = plan.push(
+        let changed = self.limit.trim().parse().unwrap_or(0) != state.config.limit
+            || self.plan_text() != state.config.plan.to_string();
+        let choice = |label, days: bool| {
+            button(text(label))
+                .padding([7, 10])
+                .style(move |_, status| flat(self.by_days == days, status))
+                .on_press(Message::ByDays(days))
+        };
+        let period = if self.by_days {
             row![
-                text("Limit"),
-                self.input(Field::Limit, "none", &self.limit).width(60),
-                text("GB, resets on day"),
+                text("Lasts"),
+                self.input(Field::PlanDays, "30", &self.plan_days).width(45),
+                text("days, from"),
+                self.input(Field::PlanStart, "2026-12-05", &self.plan_start)
+                    .width(95),
+            ]
+        } else {
+            row![
+                text("Resets on day"),
                 self.input(Field::ResetDay, "1", &self.reset_day).width(45),
+            ]
+        };
+        plan = plan
+            .push(
+                row![
+                    text("Limit"),
+                    self.input(Field::Limit, "none", &self.limit).width(60),
+                    text("GB"),
+                    horizontal_space(),
+                    choice("Monthly", false),
+                    choice("By days", true),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .push(
+                row![
+                    period.spacing(8).align_y(Center),
+                    horizontal_space(),
+                    self.action("Save", changed.then_some(Message::SavePlan))
+                ]
+                .align_y(Center),
+            );
+        let carrier = column![
+            row![
+                text("Ask the carrier"),
                 horizontal_space(),
+                self.input(Field::Code, "*100#", &self.code).width(90),
                 self.action(
-                    "Save",
-                    (self.limit.trim().parse().unwrap_or(0) != state.config.limit
-                        || self.reset_day.trim() != state.config.reset_day.to_string())
-                    .then_some(Message::SavePlan)
+                    "Ask",
+                    self.sim_ready()
+                        .then(|| Message::Send(Command::Ussd(self.code.trim().into())))
                 )
             ]
             .spacing(8)
             .align_y(Center),
-        );
+            plain(if state.reply.is_empty() {
+                "Shows how much is left on the card".into()
+            } else {
+                state.reply.clone()
+            })
+            .size(12)
+            .color(if state.reply.is_empty() { DIM } else { TEXT }),
+            row![
+                text("Correct the used data"),
+                horizontal_space(),
+                self.input(Field::Used, "12.5", &self.used).width(60),
+                text("GB"),
+                self.action("Set", (!self.used.is_empty()).then_some(Message::SetUsed)),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ]
+        .spacing(10);
         let today = state.days.last().copied().unwrap_or(0);
         let chart = |title, value: String, bars| {
             card(
@@ -677,6 +850,7 @@ impl App {
         let speeds = std::iter::repeat_n(0, empty).chain(self.speeds.iter().copied());
         column![
             card(plan),
+            card(carrier),
             chart(
                 "Last 30 days",
                 format!("Today {}", bytes(today)),
@@ -716,6 +890,194 @@ impl App {
                 .align_y(Center)
             ),
         ]
+    }
+
+    fn messages(&self) -> Column<'_, Message> {
+        let state = &self.state;
+        let parts = match pdu::count(&self.text) {
+            _ if self.text.is_empty() => String::new(),
+            1 => "1 SMS".into(),
+            parts => format!("{parts} SMS"),
+        };
+        let ready = self.sim_ready() && !self.to.is_empty() && !self.text.is_empty();
+        let mut page = column![card(
+            column![
+                self.input(Field::To, "Phone number", &self.to),
+                self.input(Field::Text, "Message", &self.text),
+                row![
+                    text(parts).size(12).color(DIM),
+                    horizontal_space(),
+                    self.action(
+                        "Send",
+                        ready.then(|| {
+                            Message::Send(Command::SendSms(self.to.clone(), self.text.clone()))
+                        })
+                    )
+                ]
+                .align_y(Center)
+            ]
+            .spacing(8)
+        )];
+        let empty = match &state.sms {
+            None if self.sim_ready() => "Reading messages",
+            None => "Messages need a working SIM card",
+            Some(list) if list.is_empty() => "No messages",
+            Some(_) => "",
+        };
+        if !empty.is_empty() {
+            page = page.push(card(text(empty).color(DIM)));
+        }
+        for sms in state.sms.iter().flatten() {
+            let small = |label, message| {
+                button(text(label).size(12))
+                    .padding([4, 8])
+                    .style(|_, status| flat(false, status))
+                    .on_press(message)
+            };
+            let buttons = if self.delete.as_ref() == Some(&sms.places) {
+                row![
+                    small(
+                        "Delete for good",
+                        Message::Send(Command::DeleteSms(sms.places.clone()))
+                    ),
+                    small("Keep", Message::Delete(None)),
+                ]
+            } else {
+                row![
+                    small("Reply", Message::Reply(sms.from.clone())),
+                    small("Delete", Message::Delete(Some(sms.places.clone()))),
+                ]
+            };
+            page = page.push(card(
+                column![
+                    row![
+                        plain(sms.from.clone()),
+                        text(&sms.date).size(12).color(DIM),
+                        horizontal_space(),
+                        buttons
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                    plain(sms.text.clone())
+                ]
+                .spacing(4),
+            ));
+        }
+        page
+    }
+
+    fn calls(&self) -> Column<'_, Message> {
+        let state = &self.state;
+        let top = if let Some(call) = &state.call {
+            let status = match call.state {
+                CallState::Incoming => "Incoming call",
+                CallState::Dialing => "Calling",
+                CallState::Ringing => "Ringing",
+                CallState::Active => "In a call",
+            };
+            let mut buttons = row![].spacing(8);
+            if call.state == CallState::Incoming {
+                buttons = buttons.push(self.action("Answer", Some(Message::Send(Command::Answer))));
+            } else {
+                buttons = buttons.push(self.action(
+                    if state.muted { "Unmute" } else { "Mute" },
+                    Some(Message::Send(Command::Mute(!state.muted))),
+                ));
+            }
+            buttons = buttons.push(self.action("Hang up", Some(Message::Send(Command::HangUp))));
+            row![
+                column![
+                    text(&call.number).size(20),
+                    text(status).size(12).color(DIM)
+                ]
+                .spacing(3),
+                horizontal_space(),
+                buttons
+            ]
+        } else {
+            row![
+                self.input(Field::Number, "Phone number", &self.number),
+                self.action(
+                    "Call",
+                    (self.sim_ready() && !self.number.is_empty())
+                        .then(|| Message::Send(Command::Dial(self.number.clone())))
+                )
+            ]
+            .spacing(8)
+        };
+        let keys =
+            ["123", "456", "789", "*0#"]
+                .into_iter()
+                .fold(column![].spacing(4), |rows, keys| {
+                    rows.push(keys.chars().fold(row![].spacing(4), |row, key| {
+                        row.push(
+                            button(text(key).size(16).width(Fill).center())
+                                .width(Fill)
+                                .padding(8)
+                                .style(|_, status| flat(status != button::Status::Hovered, status))
+                                .on_press(Message::Key(key)),
+                        )
+                    }))
+                });
+        let hint = if !cfg!(feature = "calls") {
+            "This build has no call sound"
+        } else if self.sim_ready() {
+            "Uses the default microphone and speakers of this computer"
+        } else {
+            "Calls need a working SIM card"
+        };
+        column![
+            card(top.align_y(Center)),
+            card(keys),
+            card(text(hint).size(12).color(DIM))
+        ]
+    }
+
+    fn gps(&self) -> Column<'_, Message> {
+        let state = &self.state;
+        let mut page = column![card(option(
+            "GPS",
+            "Works without a SIM card. Needs its own antenna and open sky.",
+            state.gps.is_some(),
+            |on| Message::Send(Command::Gps(on))
+        ))];
+        match &state.gps {
+            None => {}
+            Some(None) => {
+                page = page.push(card(
+                    column![
+                        text("Looking for satellites"),
+                        text("The first position takes about a minute")
+                            .size(12)
+                            .color(DIM)
+                    ]
+                    .spacing(3),
+                ));
+            }
+            Some(Some(position)) => {
+                page = page
+                    .push(card(
+                        row![
+                            column![
+                                text(position.to_string()).size(18),
+                                text(&position.time).size(12).color(DIM)
+                            ]
+                            .spacing(3),
+                            horizontal_space(),
+                            self.action("Copy", Some(Message::Copy(position.to_string())))
+                        ]
+                        .align_y(Center),
+                    ))
+                    .push(card(
+                        row![
+                            figure("Altitude", format!("{:.0} m", position.altitude)),
+                            figure("Speed", format!("{:.0} km/h", position.speed)),
+                        ]
+                        .spacing(10),
+                    ));
+            }
+        }
+        page
     }
 
     fn network(&self) -> Column<'_, Message> {
@@ -817,6 +1179,11 @@ impl App {
             card(manual)
         ]
     }
+}
+
+/// Text from outside. Other scripts and emoji need the slower font lookup.
+fn plain<'a>(content: String) -> iced::widget::Text<'a> {
+    text(content).shaping(text::Shaping::Advanced)
 }
 
 fn option<'a>(

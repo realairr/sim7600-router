@@ -371,7 +371,27 @@ pub fn hotspot_start(ssid: &str, password: &str) -> Result<(), String> {
         .lines()
         .find_map(|line| line.strip_suffix(":wifi"))
         .ok_or("This computer has no Wi-Fi adapter for a hotspot.")?;
-    nm(&[
+    hotspot_profile(wifi, ssid, &mut nm)?;
+    let secret = format!("802-11-wireless-security.psk:{password}\n");
+    let up = [
+        "--wait",
+        "30",
+        "connection",
+        "up",
+        "uuid",
+        AP_UUID,
+        "passwd-file",
+        "/dev/stdin",
+    ];
+    if let Err(error) = run("nmcli", &up, &secret) {
+        let _ = remove(AP_UUID, AP_NAME, &mut nm);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn hotspot_profile(wifi: &str, ssid: &str, call: Call) -> Result<(), String> {
+    call(&[
         "connection",
         "add",
         "save",
@@ -392,6 +412,13 @@ pub fn hotspot_start(ssid: &str, password: &str) -> Result<(), String> {
         "ap",
         "802-11-wireless-security.key-mgmt",
         "wpa-psk",
+        // Without these NetworkManager also offers the old WPA and TKIP.
+        "802-11-wireless-security.proto",
+        "rsn",
+        "802-11-wireless-security.pairwise",
+        "ccmp",
+        "802-11-wireless-security.group",
+        "ccmp",
         // The password is never stored. It arrives through stdin, because
         // other users can read the arguments of a process.
         "802-11-wireless-security.psk-flags",
@@ -400,23 +427,8 @@ pub fn hotspot_start(ssid: &str, password: &str) -> Result<(), String> {
         "shared",
         "ipv6.method",
         "disabled",
-    ])?;
-    let secret = format!("802-11-wireless-security.psk:{password}\n");
-    let up = [
-        "--wait",
-        "30",
-        "connection",
-        "up",
-        "uuid",
-        AP_UUID,
-        "passwd-file",
-        "/dev/stdin",
-    ];
-    if let Err(error) = run("nmcli", &up, &secret) {
-        let _ = remove(AP_UUID, AP_NAME, &mut nm);
-        return Err(error);
-    }
-    Ok(())
+    ])
+    .map(drop)
 }
 
 pub fn hotspot_stop() -> Result<(), String> {
@@ -468,6 +480,19 @@ mod tests {
             assert!(calls[1].contains("connection.autoconnect no ipv4.route-metric 50"));
             assert!(calls[1].contains("gsm.apn internet"));
             assert_eq!(calls.last().unwrap().contains("delete"), fail);
+        }
+    }
+
+    #[test]
+    fn the_hotspot_allows_wpa2_with_aes_only() {
+        let mut command = String::new();
+        hotspot_profile("wlan0", "Home", &mut |args| {
+            command = args.join(" ");
+            Ok(String::new())
+        })
+        .unwrap();
+        for setting in ["proto rsn", "pairwise ccmp", "group ccmp", "psk-flags 2"] {
+            assert!(command.contains(setting), "{setting} is missing");
         }
     }
 

@@ -1,19 +1,63 @@
 [package]
 name = "sim7600-router"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+default-run = "router"
+
+[lib]
+name = "sim7600_router"
+path = "src/lib.rs"
 
 [[bin]]
 name = "router"
 path = "src/main.rs"
 
+[[bin]]
+name = "router-gui"
+path = "src/desktop.rs"
+required-features = ["desktop"]
+
 [features]
 default = ["desktop"]
-desktop = ["dep:iced"]
+desktop = ["dep:iced", "dep:rfd", "dep:tray-icon"]
 
 [dependencies]
-iced = { version = "0.13.1", optional = true, default-features = false, features = ["wgpu", "tiny-skia", "fira-sans", "canvas", "tokio"] }
-serialport = { version = "4", default-features = false }
+ctrlc = { version = "3.5", features = ["termination"] }
+iced = { version = "0.13.1", optional = true, default-features = false, features = ["tiny-skia", "fira-sans", "tokio"] }
+dirs = "6"
+nusb = "0.2.10"
+serialport = { version = "4.10", default-features = false, features = ["usbportinfo-interface"] }
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"], optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.18", default-features = false, optional = true }
+tray-icon = { version = "0.29", default-features = false, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows = { version = "0.62", features = [
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.dev]
 debug = 0
+
+[profile.release]
+lto = "thin"
+strip = true

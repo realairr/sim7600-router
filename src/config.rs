@@ -1,0 +1,218 @@
+use crate::modem;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub apn: String,
+    pub failover: bool,
+    pub ssid: String,
+    /// Monthly limit in GB. Zero means none.
+    pub limit: u32,
+    /// Day of the month when the data plan starts again.
+    pub reset_day: u8,
+    /// Use the network card mode while the program runs.
+    pub auto_usb: bool,
+    /// The USB mode to return to. It survives a crash.
+    pub restore_usb: Option<u16>,
+    /// Closing the window keeps the program in the tray.
+    pub tray: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            apn: String::new(),
+            failover: true,
+            ssid: "SIM7600".into(),
+            limit: 0,
+            reset_day: 1,
+            auto_usb: true,
+            restore_usb: None,
+            tray: true,
+        }
+    }
+}
+
+/// Fixed place for the lock and the pointer to a folder chosen in Settings.
+pub fn root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SIM7600_ROUTER_DIR") {
+        return Some(dir.into());
+    }
+    // A server has no Documents folder.
+    dirs::document_dir()
+        .or_else(dirs::config_dir)
+        .map(|dir| dir.join("sim7600-router"))
+}
+
+/// Where the settings and data usage live.
+pub fn dir() -> Option<PathBuf> {
+    let root = root()?;
+    match fs::read_to_string(root.join("folder")) {
+        Ok(path) if Path::new(path.trim()).is_absolute() => Some(path.trim().into()),
+        _ => Some(root),
+    }
+}
+
+const FILES: [&str; 2] = ["config", "usage.csv"];
+
+/// Moves the data. The old files go away only after every copy succeeded.
+pub fn move_to(new: &Path) -> Result<(), String> {
+    let (root, old) = root().zip(dir()).ok_or("No home directory.")?;
+    move_files(&root, &old, new)
+}
+
+fn move_files(root: &Path, old: &Path, new: &Path) -> Result<(), String> {
+    let text = |e: io::Error| format!("Could not use this folder: {e}");
+    if new == old {
+        return Ok(());
+    }
+    let path = new
+        .to_str()
+        .filter(|_| new.is_absolute())
+        .ok_or("Choose a folder with a plain full path.")?;
+    if FILES.iter().any(|file| new.join(file).exists()) {
+        return Err("This folder already has SIM7600 Router data in it.".into());
+    }
+    fs::create_dir_all(new).map_err(text)?;
+    fs::create_dir_all(root).map_err(text)?;
+    for file in FILES.iter().filter(|file| old.join(file).exists()) {
+        fs::copy(old.join(file), new.join(file)).map_err(text)?;
+    }
+    fs::write(root.join("folder"), path).map_err(text)?;
+    for file in FILES {
+        let _ = fs::remove_file(old.join(file));
+    }
+    Ok(())
+}
+
+pub fn exists() -> bool {
+    dir().is_some_and(|dir| dir.join("config").exists())
+}
+
+fn on(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        dir()
+            .and_then(|dir| fs::read_to_string(dir.join("config")).ok())
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut config = Self::default();
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            match key {
+                "apn" if valid_apn(value) => config.apn = value.into(),
+                "failover" => config.failover = value != "off",
+                "ssid" => config.ssid = value.into(),
+                "limit_gb" => config.limit = value.parse().unwrap_or(0),
+                "reset_day" => {
+                    config.reset_day = value.parse().unwrap_or(1).clamp(1, 31);
+                }
+                "auto_usb" => config.auto_usb = value != "off",
+                "restore_usb" => {
+                    config.restore_usb = u16::from_str_radix(value, 16)
+                        .ok()
+                        .filter(|mode| matches!(*mode, modem::QMI | modem::RNDIS | modem::ECM));
+                }
+                "tray" => config.tray = value != "off",
+                _ => {}
+            }
+        }
+        config
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "apn={}\nfailover={}\nssid={}\nlimit_gb={}\nreset_day={}\nauto_usb={}\nrestore_usb={}\ntray={}\n",
+            self.apn,
+            on(self.failover),
+            self.ssid,
+            self.limit,
+            self.reset_day,
+            on(self.auto_usb),
+            self.restore_usb
+                .map_or(String::new(), |mode| format!("{mode:x}")),
+            on(self.tray),
+        )
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let write = || -> io::Result<()> {
+            let dir = dir().ok_or_else(|| io::Error::other("no home directory"))?;
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("config"), self.text())
+        };
+        write().map_err(|e| format!("Could not save settings: {e}"))
+    }
+}
+
+/// An empty APN means the carrier default.
+pub fn valid_apn(apn: &str) -> bool {
+    apn.len() <= 100
+        && apn
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+}
+
+pub fn check_hotspot(ssid: &str, password: &str) -> Result<(), String> {
+    if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(char::is_control) {
+        return Err("The hotspot name needs 1 to 32 characters.".into());
+    }
+    if !(8..=63).contains(&password.len()) || !password.bytes().all(|c| matches!(c, 32..=126)) {
+        return Err("The hotspot password needs 8 to 63 plain characters.".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_round_trip_and_ignore_a_bad_apn() {
+    let config = Config {
+        apn: "internet".into(),
+        failover: false,
+        ssid: "a=b c".into(),
+        limit: 50,
+        reset_day: 5,
+        auto_usb: false,
+        restore_usb: Some(modem::QMI),
+        tray: false,
+    };
+    assert_eq!(Config::parse(&config.text()), config);
+    assert_eq!(
+        Config::parse("apn=x\";AT\nnonsense\nrestore_usb=1234\nreset_day=0"),
+        Config::default()
+    );
+}
+
+#[test]
+fn hotspot_limits() {
+    assert!(check_hotspot("Home", "12345678").is_ok());
+    assert!(check_hotspot("", "12345678").is_err());
+    assert!(check_hotspot("Home", "1234567").is_err());
+    assert!(check_hotspot("Home", "1234567\n8").is_err());
+}
+
+#[test]
+fn moves_the_data_and_never_overwrites() {
+    let base = std::env::temp_dir().join(format!("sim7600-move-{}", std::process::id()));
+    let (old, new) = (base.join("old"), base.join("new"));
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("usage.csv"), "first").unwrap();
+    move_files(&old, &old, &new).unwrap();
+    assert_eq!(fs::read_to_string(new.join("usage.csv")).unwrap(), "first");
+    assert!(!old.join("usage.csv").exists());
+    assert_eq!(
+        fs::read_to_string(old.join("folder")).unwrap(),
+        new.to_str().unwrap()
+    );
+    fs::write(old.join("usage.csv"), "second").unwrap();
+    assert!(move_files(&old, &old, &new).is_err());
+    assert_eq!(fs::read_to_string(new.join("usage.csv")).unwrap(), "first");
+    fs::remove_dir_all(base).unwrap();
+}

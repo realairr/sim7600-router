@@ -1,639 +1,997 @@
-use super::{Route, route};
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod startup;
+mod tray;
+
 use iced::{
+    Alignment::Center,
     Color, Element,
     Length::{Fill, FillPortion},
-    Point, Rectangle, Renderer, Size, Theme, mouse,
+    Size, Task, Theme,
+    futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
     widget::{
-        Column, button, canvas, column, container, horizontal_space, progress_bar, row, scrollable,
-        text, text_input, toggler, vertical_space,
+        Column, Space, button, column, container, horizontal_space, row, scrollable, text,
+        text_input, toggler,
     },
+    window,
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
+use sim7600_router::{
+    config::{self, Config},
+    engine::{self, Command, Snapshot},
+    modem::{self, Network},
 };
+use std::{collections::VecDeque, fs, path::PathBuf, sync::mpsc::Sender, thread::JoinHandle};
 
-pub fn run() -> iced::Result {
-    iced::application("SIM7600 Router   /   Preview", Panel::update, Panel::view)
+fn main() -> iced::Result {
+    let hidden = std::env::args().any(|arg| arg == "--hidden");
+    // Switching adapters needs administrator rights, so ask once at the start.
+    #[cfg(windows)]
+    if !sim7600_router::os::is_admin()
+        && !std::env::args().any(|arg| arg == "--no-admin")
+        && sim7600_router::os::relaunch_as_admin(if hidden { "--hidden" } else { "" })
+    {
+        return Ok(());
+    }
+    let Some(_lock) = single_instance() else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    startup::update();
+    iced::daemon("SIM7600 Router", App::update, App::view)
         .settings(iced::Settings {
-            default_text_size: iced::Pixels(14.),
+            default_text_size: iced::Pixels(13.),
             ..Default::default()
         })
-        .window(iced::window::Settings {
-            size: Size::new(740., 510.),
-            min_size: Some(Size::new(640., 440.)),
-            ..Default::default()
-        })
-        .theme(|panel| panel.theme.clone())
-        .subscription(|panel| {
-            if panel.link() == Route::Mobile || panel.samples.iter().any(|&v| v != (0., 0.)) {
-                iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick)
-            } else {
-                iced::Subscription::none()
-            }
-        })
-        .run()
+        .theme(|_, _| theme())
+        .subscription(|_| window::close_events().map(|_| Message::Closed))
+        .run_with(move || App::new(hidden))
 }
-type View<'a> = Element<'a, Msg>;
-const PAGES: [&str; 8] = [
-    "Overview",
-    "Traffic",
-    "Data usage",
-    "SIM & network",
-    "Messages",
-    "Hotspot",
-    "Failover",
-    "Diagnostics",
-];
-#[derive(Clone, Debug)]
-enum Msg {
-    Scan,
-    Ports(Result<Vec<String>, String>),
-    Page(usize),
-    Tick,
-    Theme,
-    Outage,
-    Auto(bool),
-    Sim(bool),
-    Remote(bool),
-    Hotspot(bool),
-    Edit(usize, String),
-    PreviewSms,
-    Clear,
-}
-const HOST: usize = 0;
-const APN: usize = 1;
-const LIMIT: usize = 2;
-const PHONE: usize = 3;
-const BODY: usize = 4;
-const SSID: usize = 5;
-const PIN: usize = 6;
-const PASSWORD: usize = 7;
-struct Panel {
-    ports: String,
-    scanning: bool,
-    page: usize,
-    theme: Theme,
-    online: bool,
-    auto: bool,
-    sim: bool,
-    remote: bool,
-    hotspot: bool,
-    fields: [String; 8],
-    samples: VecDeque<(f32, f32)>,
-    started: Instant,
-    used: f64,
-    messages: VecDeque<String>,
-    events: VecDeque<String>,
-}
-impl Default for Panel {
-    fn default() -> Self {
-        Self {
-            ports: "".into(),
-            scanning: false,
-            page: 0,
-            theme: graphite(false),
-            online: true,
-            auto: true,
-            sim: true,
-            remote: false,
-            hotspot: false,
-            fields: ["", "internet", "10", "", "", "SIM7600", "", ""].map(String::from),
-            samples: VecDeque::from(vec![(0., 0.); 60]),
-            started: Instant::now(),
-            used: 0.,
-            messages: VecDeque::new(),
-            events: VecDeque::from(["00:00   Preview started".into()]),
-        }
-    }
-}
-impl Panel {
-    fn link(&self) -> Route {
-        route(self.online, self.auto, self.sim)
-    }
-    fn update(&mut self, msg: Msg) -> iced::Task<Msg> {
-        let before = self.link();
-        match msg {
-            Msg::Scan => {
-                self.scanning = true;
-                return iced::Task::perform(async { crate::modem::ports() }, Msg::Ports);
-            }
-            Msg::Ports(result) => {
-                self.scanning = false;
-                self.ports = match result {
-                    Ok(list) if list.is_empty() => "No serial ports detected".into(),
-                    Ok(list) => list.join("\n"),
-                    Err(e) => e,
-                };
-            }
 
-            Msg::Page(i) => self.page = i,
-            Msg::Theme => self.theme = graphite(!self.light()),
-            Msg::Remote(v) => self.remote = v,
-            Msg::Sim(v) => self.sim = v,
-            Msg::Auto(v) => self.auto = v,
-            Msg::Hotspot(v) => self.hotspot = v,
-            Msg::Outage => self.online = !self.online,
-            Msg::Edit(i, s) => self.fields[i] = s,
-            Msg::Clear => self.events.clear(),
-            Msg::PreviewSms => {
-                self.messages.push_front(format!(
-                    "{}    /    {}",
-                    self.fields[PHONE], self.fields[BODY]
-                ));
-                self.messages.truncate(20);
-                self.fields[BODY].clear();
+fn show_request() -> Option<PathBuf> {
+    config::root().map(|dir| dir.join("show"))
+}
+
+/// The second copy asks the first one to open its window, then exits.
+fn single_instance() -> Option<Option<fs::File>> {
+    let lock = || {
+        let dir = config::root()?;
+        fs::create_dir_all(&dir).ok()?;
+        fs::File::create(dir.join("lock")).ok()
+    };
+    let Some(file) = lock() else {
+        return Some(None);
+    };
+    match file.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => {
+            let _ = show_request().map(|path| fs::write(path, ""));
+            None
+        }
+        _ => Some(Some(file)),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Message {
+    State(Box<Snapshot>),
+    Tray(String),
+    Show,
+    Closed,
+    Stopped,
+    Page(Page),
+    Advanced,
+    SavePlan,
+    PickFolder,
+    Folder(Option<PathBuf>),
+    Send(Command),
+    Edit(Field, String),
+    SaveApn,
+    Unlock,
+    Hotspot(bool),
+    UsbMode(Option<u16>),
+    Startup(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Connection,
+    Hotspot,
+    Data,
+    Settings,
+    Network,
+    Usb,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Field {
+    Apn,
+    Pin,
+    Ssid,
+    Password,
+    Limit,
+    ResetDay,
+}
+
+struct App {
+    commands: Sender<Command>,
+    worker: Option<JoinHandle<()>>,
+    events: UnboundedSender<Message>,
+    tray: Option<tray::Tray>,
+    tray_failed: bool,
+    window: Option<window::Id>,
+    page: Page,
+    state: Snapshot,
+    apn: String,
+    pin: String,
+    ssid: String,
+    password: String,
+    limit: String,
+    reset_day: String,
+    advanced: bool,
+    /// Bytes per second, one point for every engine tick.
+    speeds: VecDeque<u64>,
+    usb_mode: Option<u16>,
+    startup: bool,
+    note: String,
+}
+
+impl App {
+    fn new(hidden: bool) -> (Self, Task<Message>) {
+        let (events, receiver): (_, UnboundedReceiver<Message>) = unbounded();
+        let config = Config::load();
+        let (apn, mut ssid, mut password) =
+            (config.apn.clone(), config.ssid.clone(), String::new());
+        if let Some((name, secret)) = sim7600_router::os::hotspot_saved() {
+            (ssid, password) = (name, secret);
+        }
+        let (limit, reset_day) = (
+            match config.limit {
+                0 => String::new(),
+                limit => limit.to_string(),
+            },
+            config.reset_day.to_string(),
+        );
+        // Start at login is on by default. Without administrator rights the
+        // first run cannot set it, so the next one tries again.
+        let mut note = String::new();
+        #[cfg(windows)]
+        let can_set = sim7600_router::os::is_admin();
+        #[cfg(not(windows))]
+        let can_set = true;
+        if can_set && !config::exists() {
+            note = match startup::set(true).and_then(|()| config.save()) {
+                Ok(()) => "This program now starts at login. Turn that off in Settings.".into(),
+                Err(error) => format!("Start at login is off: {error}"),
+            };
+        }
+        let sender = events.clone();
+        let (commands, worker) = engine::start(config, move |state| {
+            if show_request().is_some_and(|path| fs::remove_file(path).is_ok()) {
+                let _ = sender.unbounded_send(Message::Show);
             }
-            Msg::Tick => {
-                let t = self.started.elapsed().as_secs_f32();
-                let speeds = if self.link() == Route::Mobile {
-                    (
-                        14. + 6. * (t * 0.4).sin() + 3. * (t * 1.72).sin(),
-                        3. + 2. * (t * 0.72).cos(),
-                    )
-                } else {
-                    (0., 0.)
-                };
-                self.used += f64::from(speeds.0 + speeds.1) / 8.;
-                self.samples.pop_front();
-                self.samples.push_back(speeds);
-            }
-        }
-        if self.link() != before {
-            self.events.push_front(format!(
-                "{:02}:{:02}   {}",
-                self.started.elapsed().as_secs() / 60,
-                self.started.elapsed().as_secs() % 60,
-                self.status()
-            ));
-            self.events.truncate(50);
-        }
-        iced::Task::none()
-    }
-    fn status(&self) -> &'static str {
-        match self.link() {
-            Route::Primary => "Primary online",
-            Route::Mobile => "LTE backup active",
-            Route::Offline => "No connection",
-        }
-    }
-    fn light(&self) -> bool {
-        !self.theme.extended_palette().is_dark
-    }
-    fn accent(&self) -> Color {
-        self.theme.palette().primary
-    }
-    fn field(&self, id: usize, label: &'static str) -> View<'_> {
-        column![
-            text(label).size(12),
-            text_input(label, &self.fields[id])
-                .on_input(move |s| Msg::Edit(id, s))
-                .secure(matches!(id, PIN | PASSWORD))
-                .padding(8)
-        ]
-        .spacing(4)
-        .into()
-    }
-    fn test(&self) -> View<'_> {
-        button(if self.online {
-            "Simulate outage"
+            let _ = sender.unbounded_send(Message::State(Box::new(state.clone())));
+        });
+        let app = Self {
+            commands,
+            worker: Some(worker),
+            events,
+            tray: None,
+            tray_failed: false,
+            window: None,
+            page: Page::Connection,
+            state: Snapshot::default(),
+            apn,
+            pin: String::new(),
+            ssid,
+            password,
+            limit,
+            reset_day,
+            advanced: false,
+            speeds: VecDeque::new(),
+            usb_mode: None,
+            startup: startup::enabled(),
+            note,
+        };
+        let open = if hidden {
+            Task::none()
         } else {
-            "Restore primary"
-        })
-        .padding([7, 11])
-        .on_press(Msg::Outage)
+            Task::done(Message::Show)
+        };
+        (app, Task::batch([Task::stream(receiver), open]))
+    }
+
+    fn send(&mut self, command: Command) {
+        self.note.clear();
+        let _ = self.commands.send(command);
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        // The tray needs a running event loop, so it cannot start in new().
+        if self.tray.is_none() && !self.tray_failed {
+            let events = self.events.clone();
+            match tray::Tray::new(move |id| {
+                let _ = events.unbounded_send(Message::Tray(id));
+            }) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(error) => {
+                    self.tray_failed = true;
+                    self.note = error;
+                }
+            }
+        }
+        match message {
+            Message::State(state) => {
+                self.state = *state;
+                if self.speeds.len() == SPEED_POINTS {
+                    self.speeds.pop_front();
+                }
+                self.speeds
+                    .push_back(self.state.speed.0 + self.state.speed.1);
+                if let Some(tray) = &mut self.tray {
+                    tray.show(self.state.lte);
+                }
+            }
+            Message::Tray(id) => match id.as_str() {
+                "open" => return self.update(Message::Show),
+                "connect" => self.send(self.toggle()),
+                _ => return self.quit(),
+            },
+            Message::Show => {
+                if let Some(id) = self.window {
+                    return window::gain_focus(id);
+                }
+                let (id, open) = window::open(window::Settings {
+                    size: Size::new(580., 430.),
+                    min_size: Some(Size::new(540., 380.)),
+                    ..Default::default()
+                });
+                self.window = Some(id);
+                return open.discard();
+            }
+            Message::Closed => {
+                self.window = None;
+                self.pin.clear();
+                // Without a tray nobody could open or quit it again.
+                if self.tray.is_none() || !self.state.config.tray {
+                    return self.quit();
+                }
+            }
+            Message::Stopped => return iced::exit(),
+            Message::Page(page) => self.page = page,
+            Message::Advanced => self.advanced = !self.advanced,
+            Message::SavePlan => {
+                let limit = self.limit.trim();
+                let limit = if limit.is_empty() {
+                    Ok(0)
+                } else {
+                    limit.parse()
+                };
+                match (limit, self.reset_day.trim().parse()) {
+                    (Ok(limit), Ok(day)) => self.send(Command::Limit(limit, day)),
+                    _ => self.note = "Use whole numbers for the limit and the day.".into(),
+                }
+            }
+            Message::PickFolder => {
+                let mut dialog = rfd::AsyncFileDialog::new();
+                if let Some(dir) = config::dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                return Task::perform(dialog.pick_folder(), |folder| {
+                    Message::Folder(folder.map(|folder| folder.path().into()))
+                });
+            }
+            Message::Folder(folder) => {
+                if let Some(folder) = folder {
+                    self.send(Command::Folder(folder));
+                }
+            }
+            Message::Send(command) => {
+                self.usb_mode = None;
+                self.send(command);
+            }
+            Message::Edit(field, value) => {
+                *match field {
+                    Field::Apn => &mut self.apn,
+                    Field::Pin => &mut self.pin,
+                    Field::Ssid => &mut self.ssid,
+                    Field::Password => &mut self.password,
+                    Field::Limit => &mut self.limit,
+                    Field::ResetDay => &mut self.reset_day,
+                } = value;
+            }
+            Message::SaveApn => self.send(Command::Apn(self.apn.trim().into())),
+            Message::Unlock => {
+                let pin = std::mem::take(&mut self.pin);
+                self.send(Command::Pin(pin));
+            }
+            Message::Hotspot(on) => {
+                let access = on.then(|| (self.ssid.clone(), self.password.clone()));
+                self.send(Command::Hotspot(access));
+            }
+            Message::UsbMode(mode) => self.usb_mode = mode,
+            Message::Startup(on) => match startup::set(on) {
+                Ok(()) => self.startup = on,
+                Err(error) => self.note = format!("Start at login did not change: {error}"),
+            },
+        }
+        Task::none()
+    }
+
+    /// Waits for LTE to disconnect without freezing the window.
+    fn quit(&mut self) -> Task<Message> {
+        let _ = self.commands.send(Command::Quit);
+        let Some(worker) = self.worker.take() else {
+            return Task::none();
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let _ = worker.join();
+            let _ = events.unbounded_send(Message::Stopped);
+        });
+        Task::none()
+    }
+
+    fn toggle(&self) -> Command {
+        if self.state.lte {
+            Command::Disconnect
+        } else {
+            Command::Connect
+        }
+    }
+
+    fn view(&self, _: window::Id) -> Element<'_, Message> {
+        let item = |label: &'static str, indent: u16, selected, message| {
+            button(text(label))
+                .width(Fill)
+                .padding(iced::Padding::from([7, 10]).left(10 + indent))
+                .style(move |_, status| flat(selected, status))
+                .on_press(message)
+        };
+        let page =
+            |page, label, indent| item(label, indent, self.page == page, Message::Page(page));
+        let mut menu = column![
+            page(Page::Connection, "Connection", 0),
+            page(Page::Hotspot, "Hotspot", 0),
+            page(Page::Data, "Data", 0),
+            page(Page::Settings, "Settings", 0),
+            item(
+                if self.advanced {
+                    "Advanced  -"
+                } else {
+                    "Advanced  +"
+                },
+                0,
+                false,
+                Message::Advanced
+            ),
+        ]
+        .spacing(3);
+        if self.advanced {
+            menu = menu
+                .push(page(Page::Network, "SIM and network", 12))
+                .push(page(Page::Usb, "USB mode", 12));
+        }
+        let page = match self.page {
+            Page::Connection => self.connection(),
+            Page::Hotspot => self.hotspot(),
+            Page::Data => self.data(),
+            Page::Settings => self.settings(),
+            Page::Network => self.network(),
+            Page::Usb => self.usb(),
+        };
+        let message = if !self.state.busy.is_empty() {
+            format!("{}...", self.state.busy)
+        } else if self.note.is_empty() {
+            self.state.message.clone()
+        } else {
+            self.note.clone()
+        };
+        row![
+            container(menu)
+                .width(148)
+                .height(Fill)
+                .padding(8)
+                .style(|_| container::background(SIDE)),
+            column![
+                scrollable(page.spacing(10).width(Fill)).height(Fill),
+                text(message).size(12).color(DIM),
+            ]
+            .spacing(10)
+            .padding(14)
+        ]
         .into()
     }
-    fn traffic(&self) -> View<'_> {
-        let (down, up) = self.samples.back().copied().unwrap_or_default();
-        card(
-            column![
-                row![
-                    text("LTE traffic").size(15),
-                    horizontal_space(),
-                    text("Last 60 seconds").size(12)
-                ],
-                row![
-                    text(format!("Download   {down:.1} Mbps")).color(self.accent()),
-                    text(format!("Upload   {up:.1} Mbps")).color(upload_color(&self.theme))
+
+    fn connection(&self) -> Column<'_, Message> {
+        let state = &self.state;
+        // The modem falls back to 3G and 2G by itself, so show the real one.
+        let mobile = state.modem.as_ref().and_then(|modem| modem.technology);
+        let connected = format!("{} connected", mobile.unwrap_or("4G"));
+        let (title, color) = match (state.lte, state.primary_ok) {
+            (true, _) => (connected.as_str(), TEXT),
+            (_, None) => ("Checking", DIM),
+            (_, Some(true)) => ("Online", TEXT),
+            (_, Some(false)) => ("No internet", RED),
+        };
+        let through = match (&state.primary, state.primary_ok) {
+            (Some(name), Some(false)) => format!("{name} has no internet"),
+            (Some(name), _) => name.clone(),
+            (None, _) => "No other network".into(),
+        };
+        let action = button(text(if state.lte {
+            "Disconnect"
+        } else {
+            "Use 4G now"
+        }))
+        .padding([9, 16])
+        .style(|_, status| solid(status))
+        .on_press_maybe(
+            (state.busy.is_empty() && state.usb_mode.is_some())
+                .then(|| Message::Send(self.toggle())),
+        );
+        let header = card(
+            row![
+                column![
+                    text(title.to_owned()).size(20).color(color),
+                    text(through).size(12).color(DIM)
                 ]
-                .spacing(17),
-                canvas(Plot(&self.samples, self.accent()))
-                    .width(Fill)
-                    .height(82),
-                row![
-                    text("60s ago").size(11),
-                    horizontal_space(),
-                    text("Now").size(11)
-                ]
+                .spacing(3),
+                horizontal_space(),
+                action
             ]
-            .spacing(8),
-        )
-    }
-    fn usage(&self) -> View<'_> {
-        let cap = self.fields[LIMIT]
-            .parse::<f64>()
-            .ok()
-            .filter(|x| x.is_finite() && *x > 0.);
-        let ratio = cap.map(|x| self.used / 1000. / x).unwrap_or_default();
-        card(
-            column![
-                text("Session data").size(14),
-                text(format!("{:.1} MB", self.used)).size(20),
-                progress_bar(0.0..=1., ratio.min(1.) as f32)
-                    .height(6)
-                    .style(|theme: &Theme| progress_bar::Style {
-                        background: gray(if theme.extended_palette().is_dark {
-                            65
-                        } else {
-                            225
-                        })
-                        .into(),
-                        bar: theme.palette().primary.into(),
-                        border: iced::Border::default().rounded(3)
-                    }),
-                text(match cap {
-                    Some(v) => format!("{:.1}% of {v} GB   /   Display only", ratio * 100.),
-                    None => "Enter a positive limit in GB".into(),
-                })
-                .size(12)
+            .align_y(Center),
+        );
+        let (speed_down, speed_up) = state.speed;
+        let traffic = card(
+            row![
+                figure("Download", format!("{}/s", bytes(speed_down))),
+                figure("Upload", format!("{}/s", bytes(speed_up))),
+                figure("This session", bytes(state.used)),
             ]
             .spacing(10),
+        );
+        let failover = card(
+            row![
+                column![
+                    text("Automatic failover"),
+                    text(plan(state)).size(12).color(DIM)
+                ]
+                .spacing(3),
+                horizontal_space(),
+                toggler(state.config.failover)
+                    .on_toggle(|on| Message::Send(Command::Failover(on)))
+                    .style(switch)
+            ]
+            .align_y(Center),
+        );
+        column![header, self.modem(), traffic, failover]
+    }
+
+    fn modem(&self) -> Element<'_, Message> {
+        let state = &self.state;
+        let Some(usb_mode) = state.usb_mode else {
+            return card(
+                column![
+                    text("No modem"),
+                    text("Connect the SIM7600 over USB").size(12).color(DIM)
+                ]
+                .spacing(3),
+            );
+        };
+        let Some(modem) = &state.modem else {
+            return card(
+                column![
+                    text(format!("SIM7600, {}", modem::mode_name(usb_mode))),
+                    text(if state.modem_error.is_empty() {
+                        "Reading the modem"
+                    } else {
+                        &state.modem_error
+                    })
+                    .size(12)
+                    .color(DIM)
+                ]
+                .spacing(3),
+            );
+        };
+        let detail = if !modem.radio {
+            "Radio off, it turns on when you connect".into()
+        } else if let Some(problem) = modem.problem() {
+            problem
+        } else {
+            match modem.dbm {
+                Some(dbm) => format!("{dbm} dBm, {}", modem.registration),
+                None => modem.registration.into(),
+            }
+        };
+        let bars = (0..4u8).fold(row![].spacing(3).align_y(iced::Alignment::End), |row, i| {
+            let color = if i < modem.bars() { TEXT } else { LINE };
+            row.push(
+                container(Space::new(5, 6 + 5 * u16::from(i)))
+                    .style(move |_| container::background(color)),
+            )
+        });
+        card(
+            row![
+                column![
+                    text(modem.operator.as_deref().unwrap_or("SIM7600")),
+                    text(detail).size(12).color(DIM)
+                ]
+                .spacing(3),
+                horizontal_space(),
+                text(modem.technology.unwrap_or_default()).size(16),
+                bars
+            ]
+            .spacing(12)
+            .align_y(Center),
         )
     }
-    fn overview(&self) -> Column<'_, Msg> {
-        let state = if !self.sim {
-            "No SIM"
-        } else if self.link() == Route::Mobile {
-            "Connected"
-        } else if self.auto {
-            "Standby"
-        } else {
-            "Disabled"
+
+    fn hotspot(&self) -> Column<'_, Message> {
+        let state = match self.state.hotspot {
+            None => "Off".into(),
+            Some(None) => "On".into(),
+            Some(Some(1)) => "On, 1 device".into(),
+            Some(Some(count)) => format!("On, {count} devices"),
         };
-        column![
+        let on = self.state.hotspot.is_some();
+        let mut form = column![
+            row![
+                column![text("Wi-Fi hotspot"), text(state).size(12).color(DIM)].spacing(3),
+                horizontal_space(),
+                toggler(on)
+                    .on_toggle_maybe(self.state.busy.is_empty().then_some(Message::Hotspot))
+                    .style(switch)
+            ]
+            .align_y(Center)
+        ]
+        .spacing(12);
+        if cfg!(target_os = "macos") {
+            form = form.push(
+                text("macOS keeps this switch to itself. It opens Internet Sharing for you.")
+                    .size(12)
+                    .color(DIM),
+            );
+        } else {
+            form = form
+                .push(self.field(Field::Ssid, "Name", &self.ssid, !on))
+                .push(self.field(Field::Password, "Password", &self.password, !on));
+        }
+        column![card(form)]
+    }
+
+    fn input<'a>(
+        &self,
+        field: Field,
+        hint: &str,
+        value: &str,
+    ) -> text_input::TextInput<'a, Message> {
+        text_input(hint, value)
+            .padding(8)
+            .style(input_style)
+            .on_input(move |value| Message::Edit(field, value))
+    }
+
+    fn field<'a>(
+        &self,
+        field: Field,
+        label: &'a str,
+        value: &'a str,
+        active: bool,
+    ) -> Element<'a, Message> {
+        let input = text_input(label, value)
+            .secure(matches!(field, Field::Pin | Field::Password))
+            .padding(8)
+            .style(input_style);
+        row![
+            text(label).width(70),
+            if active {
+                input.on_input(move |value| Message::Edit(field, value))
+            } else {
+                input
+            }
+        ]
+        .align_y(Center)
+        .into()
+    }
+
+    /// A button that waits while the engine works.
+    fn action(&self, label: &'static str, message: Option<Message>) -> Element<'_, Message> {
+        button(text(label))
+            .padding([8, 12])
+            .style(|_, status| solid(status))
+            .on_press_maybe(message.filter(|_| self.state.busy.is_empty()))
+            .into()
+    }
+
+    fn data(&self) -> Column<'_, Message> {
+        let state = &self.state;
+        let limit = u64::from(state.config.limit) * 1_000_000_000;
+        let used = bytes(state.period);
+        let mut plan = column![row![
+            text("This plan period"),
+            horizontal_space(),
+            text(if limit == 0 {
+                used
+            } else {
+                format!("{used} of {}", bytes(limit))
+            })
+        ]]
+        .spacing(10);
+        if let Some(percent) = state.period.saturating_mul(100).checked_div(limit) {
+            let percent = percent.min(100) as u16;
+            let color = if percent >= 80 { RED } else { TEXT };
+            let part = |portion, color| {
+                container(Space::new(Fill, 5))
+                    .width(FillPortion(portion))
+                    .style(move |_| container::background(color))
+            };
+            let mut bar = row![];
+            if percent > 0 {
+                bar = bar.push(part(percent, color));
+            }
+            if percent < 100 {
+                bar = bar.push(part(100 - percent, LINE));
+            }
+            plan = plan.push(bar);
+        }
+        plan = plan.push(
+            row![
+                text("Limit"),
+                self.input(Field::Limit, "none", &self.limit).width(60),
+                text("GB, resets on day"),
+                self.input(Field::ResetDay, "1", &self.reset_day).width(45),
+                horizontal_space(),
+                self.action(
+                    "Save",
+                    (self.limit.trim().parse().unwrap_or(0) != state.config.limit
+                        || self.reset_day.trim() != state.config.reset_day.to_string())
+                    .then_some(Message::SavePlan)
+                )
+            ]
+            .spacing(8)
+            .align_y(Center),
+        );
+        let today = state.days.last().copied().unwrap_or(0);
+        let chart = |title, value: String, bars| {
             card(
                 column![
                     row![
-                        column![text(self.status()).size(20).color(
-                            if self.link() == Route::Offline {
-                                Color::from_rgb8(224, 112, 89)
-                            } else {
-                                self.accent()
-                            }
-                        )]
-                        .spacing(4),
+                        text(title).size(12).color(DIM),
                         horizontal_space(),
-                        self.test()
-                    ]
-                    .align_y(iced::Alignment::Center),
-                    row![
-                        text(format!("LTE   /   {state}")),
-                        horizontal_space(),
-                        text(if self.auto {
-                            "Automatic fallback"
-                        } else {
-                            "Fallback off"
-                        })
-                    ]
+                        text(value).size(12)
+                    ],
+                    bars
                 ]
-                .spacing(12)
+                .spacing(8),
+            )
+        };
+        let (down, up) = state.speed;
+        // Fill the left side, so new points always enter on the right.
+        let empty = SPEED_POINTS - self.speeds.len();
+        let speeds = std::iter::repeat_n(0, empty).chain(self.speeds.iter().copied());
+        column![
+            card(plan),
+            chart(
+                "Last 30 days",
+                format!("Today {}", bytes(today)),
+                bars(state.days.iter().copied(), 3)
             ),
-            self.traffic(),
-            row![
-                container(self.usage()).width(FillPortion(1)),
-                container(card(
-                    column![
-                        text("SIM7600G-H").size(14),
-                        text(if self.sim {
-                            "LTE   /   Band 3"
-                        } else {
-                            "SIM missing"
-                        })
-                        .size(18),
-                        text(if self.sim {
-                            "Demo carrier     -87 dBm"
-                        } else {
-                            "No signal data"
-                        }),
-                        button("Network details")
-                            .padding(0)
-                            .style(button::text)
-                            .on_press(Msg::Page(3))
-                    ]
-                    .spacing(5)
-                ))
-                .width(FillPortion(1))
-            ]
-            .spacing(9)
+            chart(
+                "Speed, last 2 minutes",
+                format!("{}/s", bytes(down + up)),
+                bars(speeds, 1)
+            ),
         ]
-        .spacing(9)
     }
-    fn hotspot_status(&self) -> &'static str {
-        if !self.hotspot {
-            "Hotspot off"
-        } else if self.fields[SSID].trim().is_empty() || self.fields[PASSWORD].len() < 8 {
-            "Enter a name and at least 8 password characters"
-        } else if self.link() != Route::Mobile {
-            "Waiting for LTE"
-        } else {
-            "Simulated hotspot active"
-        }
+
+    fn settings(&self) -> Column<'_, Message> {
+        let folder = config::dir().map_or("No home folder".into(), |dir| dir.display().to_string());
+        column![
+            card(option(
+                "Start at login",
+                "Starts hidden in the tray",
+                self.startup,
+                Message::Startup
+            )),
+            card(option(
+                "Keep running in the tray",
+                "Off means closing the window quits and disconnects 4G",
+                self.state.config.tray,
+                |on| Message::Send(Command::Tray(on))
+            )),
+            card(
+                row![
+                    column![text("Data folder"), text(folder).size(12).color(DIM)]
+                        .spacing(3)
+                        .width(Fill),
+                    self.action("Change", Some(Message::PickFolder))
+                ]
+                .spacing(10)
+                .align_y(Center)
+            ),
+        ]
     }
-    fn content(&self) -> Column<'_, Msg> {
-        match self.page {
-            0 => self.overview(),
-            1 => column![self.traffic(), self.test()].spacing(12),
-            2 => column![self.usage(), self.field(LIMIT, "Session limit (GB)")].spacing(13),
-            3 => column![
-                card(
-                    column![
-                        text("Modem source").size(16),
-                        toggler(self.remote)
-                            .label("Remote server")
-                            .on_toggle(Msg::Remote),
-                        if self.remote {
-                            self.field(HOST, "Server address (preview only)")
-                        } else {
-                            text("Local USB   /   SIM7600G-H").into()
-                        }
-                    ]
-                    .spacing(10)
-                ),
-                card(
-                    column![
-                        toggler(self.sim)
-                            .label("Simulate SIM present")
-                            .on_toggle(Msg::Sim),
-                        text(if self.sim {
-                            "Demo carrier   /   LTE B3   /   -87 dBm"
-                        } else {
-                            "No SIM detected"
-                        }),
-                        self.field(APN, "Access point (APN)"),
-                        self.field(PIN, "SIM PIN (dummy values only)")
-                    ]
-                    .spacing(10)
+
+    fn network(&self) -> Column<'_, Message> {
+        let state = &self.state;
+        let modem = state.modem.as_ref();
+        let mut sim = column![
+            row![
+                self.field(Field::Apn, "APN", &self.apn, true),
+                self.action(
+                    "Save",
+                    (self.apn.trim() != state.config.apn).then_some(Message::SaveApn)
                 )
             ]
-            .spacing(10),
-            4 => {
-                let can_preview =
-                    !self.fields[PHONE].trim().is_empty() && !self.fields[BODY].trim().is_empty();
-                let mut body = column![
-                    self.field(PHONE, "Demo recipient"),
-                    self.field(BODY, "Message"),
-                    button("Add local preview")
-                        .padding(10)
-                        .on_press_maybe(can_preview.then_some(Msg::PreviewSms)),
-                    text("Outbox previews").size(16)
+            .spacing(8)
+        ]
+        .spacing(10);
+        if modem.is_some_and(|modem| modem.sim == "SIM PIN") {
+            sim = sim.push(
+                row![
+                    self.field(Field::Pin, "PIN", &self.pin, true),
+                    self.action("Unlock", (!self.pin.is_empty()).then_some(Message::Unlock))
                 ]
-                .spacing(10);
-                for s in &self.messages {
-                    body = body.push(card(column![text(s.as_str())]));
-                }
-                body.push(text("Inbox   /   No incoming messages"))
-            }
-            5 => column![card(
-                column![
-                    toggler(self.hotspot)
-                        .label("Share LTE over Wi-Fi")
-                        .on_toggle(Msg::Hotspot),
-                    self.field(SSID, "Network name"),
-                    self.field(PASSWORD, "Wi-Fi password (dummy values only)"),
-                    text(self.hotspot_status())
-                ]
-                .spacing(12)
-            )],
-            6 => column![card(
-                column![
-                    toggler(self.auto)
-                        .label("Automatic LTE fallback")
-                        .on_toggle(Msg::Auto),
-                    text("Return to the primary link as soon as it recovers."),
-                    text(self.status()).size(18),
-                    self.test(),
-                    toggler(self.sim)
-                        .label("Simulate SIM present")
-                        .on_toggle(Msg::Sim)
-                ]
-                .spacing(13)
-            )],
-            _ => {
-                let mut log = column![
-                    text("Simulated route history").size(15),
-                    button("Clear history").on_press(Msg::Clear)
-                ]
-                .spacing(9);
-                for e in &self.events {
-                    log = log.push(text(e.as_str()));
-                }
-                column![
-                    card(
-                        column![
-                            row![
-                                text("Local serial ports").size(16),
-                                horizontal_space(),
-                                button("Scan ports")
-                                    .on_press_maybe((!self.scanning).then_some(Msg::Scan))
-                            ]
-                            .align_y(iced::Alignment::Center),
-                            text(if self.scanning {
-                                "Scanning..."
-                            } else {
-                                self.ports.as_str()
-                            })
-                        ]
-                        .spacing(8)
-                    ),
-                    card(log)
-                ]
-                .spacing(10)
-            }
-        }
-    }
-    fn view(&self) -> View<'_> {
-        let mut nav = Column::new();
-        for (i, label) in PAGES.iter().enumerate() {
-            let selected = self.page == i;
-            nav = nav.push(
-                button(text(*label).size(14))
-                    .width(Fill)
-                    .padding([10, 14])
-                    .style(move |theme, status| nav_style(theme, status, selected))
-                    .on_press(Msg::Page(i)),
+                .spacing(8),
             );
         }
-        nav = nav.push(vertical_space()).push(
-            button(if self.light() {
-                "Dark mode"
-            } else {
-                "Light mode"
-            })
-            .style(|theme, status| nav_style(theme, status, false))
-            .padding([10, 14])
-            .width(Fill)
-            .on_press(Msg::Theme),
-        );
-        let header = row![
-            text(PAGES[self.page]).size(22),
+        let networks = Network::ALL
+            .into_iter()
+            .fold(row![].spacing(4), |row, mode| {
+                let selected = modem.and_then(|modem| modem.network) == Some(mode);
+                row.push(
+                    button(text(mode.label()))
+                        .padding([7, 12])
+                        .style(move |_, status| flat(selected, status))
+                        .on_press_maybe(
+                            (state.busy.is_empty() && modem.is_some())
+                                .then_some(Message::Send(Command::Network(mode))),
+                        ),
+                )
+            });
+        sim = sim
+            .push(row![text("Network").width(70), networks].align_y(Center))
+            .push(
+                text("Auto uses 4G and falls back to 3G, then 2G")
+                    .size(12)
+                    .color(DIM),
+            );
+        column![card(sim)]
+    }
+
+    fn usb(&self) -> Column<'_, Message> {
+        let state = &self.state;
+        let current = state.usb_mode.map_or("Not connected".into(), |mode| {
+            format!("{} ({mode:04x})", modem::mode_name(mode))
+        });
+        let mut manual = column![row![
+            text("Current mode"),
             horizontal_space(),
-            text(if self.page == 7 {
-                "Local diagnostics"
-            } else if self.remote {
-                "Simulation   /   Remote"
-            } else {
-                "Simulation   /   USB"
-            })
-            .color(self.accent())
-        ]
-        .align_y(iced::Alignment::Center);
-        row![
-            container(nav)
-                .width(148)
-                .height(Fill)
-                .style(|theme| container::background(sidebar(theme))),
-            container(
-                column![
-                    header,
-                    scrollable(
-                        container(self.content())
-                            .width(Fill)
-                            .padding(iced::Padding::default().right(8))
-                    )
-                    .height(Fill)
+            text(current).color(DIM)
+        ]]
+        .spacing(10);
+        if let Some(mode) = self.usb_mode {
+            manual = manual
+                .push(
+                    text(format!(
+                        "Switch to {}? The modem remembers this and restarts.",
+                        modem::mode_name(mode)
+                    ))
+                    .size(12),
+                )
+                .push(
+                    row![
+                        self.action("Switch", Some(Message::Send(Command::UsbMode(mode)))),
+                        self.action("Cancel", Some(Message::UsbMode(None)))
+                    ]
+                    .spacing(8),
+                );
+        } else if let Some(mode) = state.usb_mode.filter(|_| !state.config.auto_usb) {
+            let offer = |label, target: u16| {
+                self.action(
+                    label,
+                    (mode != target).then_some(Message::UsbMode(Some(target))),
+                )
+            };
+            manual = manual.push(
+                row![
+                    offer("Use as network card", modem::NETWORK_CARD),
+                    offer("Back to QMI", modem::QMI)
                 ]
-                .spacing(10)
-            )
-            .padding(15)
-            .width(Fill)
+                .spacing(8),
+            );
+        }
+        column![
+            card(option(
+                "Switch automatically",
+                "Network card while this runs, the old mode after you quit",
+                state.config.auto_usb,
+                |on| Message::Send(Command::AutoUsb(on))
+            )),
+            card(manual)
         ]
-        .into()
     }
 }
-fn gray(value: u8) -> Color {
-    Color::from_rgb8(value, value, value)
+
+fn option<'a>(
+    title: &'a str,
+    detail: &'a str,
+    on: bool,
+    message: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    row![
+        column![text(title), text(detail).size(12).color(DIM)]
+            .spacing(3)
+            .width(Fill),
+        toggler(on).on_toggle(message).style(switch)
+    ]
+    .spacing(10)
+    .align_y(Center)
+    .into()
 }
 
-fn graphite(light: bool) -> Theme {
+const CHART_HEIGHT: u16 = 48;
+const SPEED_POINTS: usize = 60;
+
+fn bars<'a>(values: impl Iterator<Item = u64> + Clone, gap: u16) -> Element<'a, Message> {
+    let top = values.clone().max().unwrap_or(0).max(1);
+    values
+        .fold(row![].spacing(gap).height(CHART_HEIGHT), |row, value| {
+            let height = (value as f64 / top as f64 * f64::from(CHART_HEIGHT)) as u16;
+            let color = if value > 0 { TEXT } else { LINE };
+            row.push(
+                container(Space::new(Fill, height.max(1)))
+                    .width(Fill)
+                    .style(move |_| container::background(color)),
+            )
+        })
+        .align_y(iced::Alignment::End)
+        .into()
+}
+
+const TEXT: Color = Color::from_rgb(0.95, 0.95, 0.95);
+const DIM: Color = Color::from_rgb(0.62, 0.62, 0.62);
+const LINE: Color = Color::from_rgb(0.29, 0.29, 0.29);
+const SIDE: Color = Color::from_rgb(0.13, 0.13, 0.13);
+const CARD: Color = Color::from_rgb(0.175, 0.175, 0.175);
+const BACKGROUND: Color = Color::from_rgb(0.153, 0.153, 0.153);
+const DARK: Color = Color::from_rgb(0.12, 0.12, 0.12);
+const RED: Color = Color::from_rgb(0.88, 0.44, 0.35);
+
+fn theme() -> Theme {
     Theme::custom(
-        if light { "Paper" } else { "Graphite" }.into(),
+        "Graphite".into(),
         iced::theme::Palette {
-            background: gray(if light { 248 } else { 39 }),
-            text: gray(if light { 32 } else { 247 }),
-            primary: gray(if light { 53 } else { 232 }),
-            success: gray(if light { 70 } else { 210 }),
-            danger: Color::from_rgb8(210, 90, 75),
+            background: BACKGROUND,
+            text: TEXT,
+            primary: TEXT,
+            success: TEXT,
+            danger: RED,
         },
     )
 }
-fn upload_color(theme: &Theme) -> Color {
-    gray(if theme.extended_palette().is_dark {
-        158
-    } else {
-        120
-    })
+
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding([11, 14])
+        .width(Fill)
+        .style(|_| {
+            container::Style::from(CARD)
+                .border(iced::Border::default().rounded(8).width(1).color(LINE))
+        })
+        .into()
 }
-fn sidebar(theme: &Theme) -> Color {
-    gray(if theme.extended_palette().is_dark {
-        33
+
+/// What happens next, in one sentence.
+fn plan(state: &Snapshot) -> String {
+    let primary = state.primary.as_deref().unwrap_or("another network");
+    let problem = state.modem.as_ref().and_then(modem::Status::problem);
+    if state.manual {
+        "4G stays on until you press Disconnect".into()
+    } else if !state.config.failover {
+        "Off, 4G connects only when you press the button".into()
+    } else if state.usb_mode.is_none() {
+        "Starts working when you connect the modem".into()
+    } else if state.paused {
+        "Paused until your internet returns".into()
+    } else if state.lte {
+        format!("Goes back when {primary} works again")
+    } else if let Some(problem) = problem {
+        format!("Cannot take over: {problem}")
+    } else if state.primary.is_some() {
+        format!("Ready, switches to 4G when {primary} stops working")
     } else {
-        234
-    })
+        "No other network, connecting over 4G".into()
+    }
 }
-fn nav_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
-    let palette = theme.palette();
-    let fill = match status {
-        button::Status::Hovered | button::Status::Pressed => {
-            gray(if theme.extended_palette().is_dark {
-                50
-            } else {
-                222
-            })
-        }
-        _ if selected => palette.background,
-        _ => sidebar(theme),
+
+fn figure<'a>(label: &'a str, value: String) -> Element<'a, Message> {
+    column![text(label).size(12).color(DIM), text(value).size(15)]
+        .spacing(3)
+        .width(FillPortion(1))
+        .into()
+}
+
+fn flat(selected: bool, status: button::Status) -> button::Style {
+    let background = match status {
+        _ if selected => Some(LINE.into()),
+        button::Status::Hovered => Some(CARD.into()),
+        _ => None,
     };
     button::Style {
-        background: Some(fill.into()),
-        text_color: palette.text,
+        background,
+        text_color: if selected { TEXT } else { DIM },
+        border: iced::Border::default().rounded(6),
         ..Default::default()
     }
 }
-fn card(body: Column<'_, Msg>) -> View<'_> {
-    container(body)
-        .style(|theme: &Theme| {
-            let dark = theme.extended_palette().is_dark;
-            container::Style {
-                background: Some(gray(if dark { 44 } else { 255 }).into()),
-                border: iced::Border::default()
-                    .rounded(8)
-                    .width(1)
-                    .color(gray(if dark { 73 } else { 211 })),
-                ..Default::default()
-            }
-        })
-        .width(Fill)
-        .padding(12)
-        .into()
-}
-struct Plot<'a>(&'a VecDeque<(f32, f32)>, Color);
-impl canvas::Program<Msg> for Plot<'_> {
-    type State = ();
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for i in 0..=4 {
-            let y = bounds.height * i as f32 / 4.;
-            frame.stroke(
-                &canvas::Path::line(Point::new(0., y), Point::new(bounds.width, y)),
-                canvas::Stroke::default().with_color(theme.palette().text.scale_alpha(0.13)),
-            );
-        }
-        for (download, color) in [(true, self.1), (false, upload_color(theme))] {
-            let path = canvas::Path::new(|p| {
-                for (i, &(down, up)) in self.0.iter().enumerate() {
-                    let speed = if download { down } else { up };
-                    let point = Point::new(
-                        i as f32 * bounds.width / 59.,
-                        (bounds.height - 2.) * (1. - speed / 25.),
-                    );
-                    if i == 0 {
-                        p.move_to(point)
-                    } else {
-                        p.line_to(point)
-                    }
-                }
-            });
-            frame.stroke(
-                &path,
-                canvas::Stroke::default().with_width(2.).with_color(color),
-            );
-        }
-        vec![frame.into_geometry()]
+
+fn solid(status: button::Status) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Disabled => (LINE, DIM),
+        button::Status::Hovered => (Color::WHITE, DARK),
+        _ => (Color::from_rgb(0.87, 0.87, 0.87), DARK),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color,
+        border: iced::Border::default().rounded(6),
+        ..Default::default()
     }
 }
+
+fn switch(_: &Theme, status: toggler::Status) -> toggler::Style {
+    let on = matches!(
+        status,
+        toggler::Status::Active { is_toggled: true }
+            | toggler::Status::Hovered { is_toggled: true }
+    );
+    toggler::Style {
+        background: if on { TEXT } else { LINE },
+        background_border_width: 0.,
+        background_border_color: Color::TRANSPARENT,
+        foreground: if on { DARK } else { DIM },
+        foreground_border_width: 0.,
+        foreground_border_color: Color::TRANSPARENT,
+    }
+}
+
+fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: DARK.into(),
+        border: iced::Border::default().rounded(6).width(1).color(LINE),
+        ..text_input::default(theme, status)
+    }
+}
+
+fn bytes(value: u64) -> String {
+    match value {
+        0..1_000 => format!("{value} B"),
+        1_000..1_000_000 => format!("{:.0} kB", value as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", value as f64 / 1e6),
+        _ => format!("{:.2} GB", value as f64 / 1e9),
+    }
+}
+
 #[test]
-fn usage_only_increases_during_fallback() {
-    let mut panel = Panel::default();
-    let _ = panel.update(Msg::Tick);
-    assert_eq!(panel.used, 0.);
-    let _ = panel.update(Msg::Outage);
-    let _ = panel.update(Msg::Tick);
-    let used = panel.used;
-    assert!(used > 0.);
-    let _ = panel.update(Msg::Outage);
-    let _ = panel.update(Msg::Tick);
-    assert_eq!(panel.used, used);
-    assert_eq!(panel.samples.back(), Some(&(0., 0.)));
-    for i in 0..PAGES.len() {
-        let _ = panel.update(Msg::Page(i));
-        let _ = panel.view();
-    }
+fn the_plan_follows_the_state() {
+    let mut state = Snapshot {
+        primary: Some("Wi-Fi".into()),
+        usb_mode: Some(modem::RNDIS),
+        ..Default::default()
+    };
+    assert_eq!(
+        plan(&state),
+        "Ready, switches to 4G when Wi-Fi stops working"
+    );
+    state.lte = true;
+    assert_eq!(plan(&state), "Goes back when Wi-Fi works again");
+    state.manual = true;
+    assert!(plan(&state).contains("until you press Disconnect"));
+}
+
+#[test]
+fn sizes_are_short() {
+    assert_eq!(bytes(0), "0 B");
+    assert_eq!(bytes(1_500_000), "1.5 MB");
+    assert_eq!(bytes(2_340_000_000), "2.34 GB");
 }

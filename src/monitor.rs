@@ -74,7 +74,7 @@ pub fn run(args: &[String], watch: bool) -> ExitCode {
                 match health {
                     Health::Reachable => "Reachable | No backup requested",
                     Health::Pending => "Unreachable | Confirming outage",
-                    Health::Outage => "Outage | LTE fallback recommended (monitor only)",
+                    Health::Outage => "Outage | Monitor only, use router run for failover",
                 }
             );
             previous = Some(health);

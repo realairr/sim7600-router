@@ -49,23 +49,25 @@ fn main() -> iced::Result {
         .run_with(move || App::new(hidden))
 }
 
-fn show_request() -> Option<PathBuf> {
-    config::root().map(|dir| dir.join("show"))
-}
-
 /// The second copy asks the first one to open its window, then exits.
 fn single_instance() -> Option<Option<fs::File>> {
     let lock = || {
         let dir = config::root()?;
         fs::create_dir_all(&dir).ok()?;
-        fs::File::create(dir.join("lock")).ok()
+        // Never truncate: as administrator that could empty a linked file.
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("lock"))
+            .ok()
     };
     let Some(file) = lock() else {
         return Some(None);
     };
     match file.try_lock() {
         Err(fs::TryLockError::WouldBlock) => {
-            let _ = show_request().map(|path| fs::write(path, ""));
+            config::request_show();
             None
         }
         _ => Some(Some(file)),
@@ -166,8 +168,11 @@ impl App {
             };
         }
         let sender = events.clone();
+        let mut shown = config::show_requested();
         let (commands, worker) = engine::start(config, move |state| {
-            if show_request().is_some_and(|path| fs::remove_file(path).is_ok()) {
+            let asked = config::show_requested();
+            if asked.is_some() && asked != shown {
+                shown = asked;
                 let _ = sender.unbounded_send(Message::Show);
             }
             let _ = sender.unbounded_send(Message::State(Box::new(state.clone())));

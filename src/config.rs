@@ -1,7 +1,9 @@
 use crate::modem;
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +58,36 @@ pub fn dir() -> Option<PathBuf> {
     }
 }
 
+/// Replaces a file without writing through whatever is already there. The
+/// program runs as administrator on Windows, while other programs of this user
+/// can put links in its data folder.
+pub(crate) fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let mut new = path.as_os_str().to_owned();
+    new.push(format!(".{}-{stamp}.new", std::process::id()));
+    let written = fs::File::create_new(&new)?.write_all(data);
+    written
+        .and_then(|()| fs::rename(&new, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&new);
+        })
+}
+
+/// A second copy asks the running one to open its window.
+pub fn request_show() {
+    if let Some(root) = root() {
+        let _ = replace(&root.join("show"), b"");
+    }
+}
+
+/// When a second copy last asked. The file stays: deleting it as administrator
+/// could be redirected to another file.
+pub fn show_requested() -> Option<SystemTime> {
+    fs::metadata(root()?.join("show")).ok()?.modified().ok()
+}
+
 const FILES: [&str; 2] = ["config", "usage.csv"];
 
 /// Moves the data. The old files go away only after every copy succeeded.
@@ -79,9 +111,11 @@ fn move_files(root: &Path, old: &Path, new: &Path) -> Result<(), String> {
     fs::create_dir_all(new).map_err(text)?;
     fs::create_dir_all(root).map_err(text)?;
     for file in FILES.iter().filter(|file| old.join(file).exists()) {
-        fs::copy(old.join(file), new.join(file)).map_err(text)?;
+        fs::read(old.join(file))
+            .and_then(|data| replace(&new.join(file), &data))
+            .map_err(text)?;
     }
-    fs::write(root.join("folder"), path).map_err(text)?;
+    replace(&root.join("folder"), path.as_bytes()).map_err(text)?;
     for file in FILES {
         let _ = fs::remove_file(old.join(file));
     }
@@ -147,7 +181,7 @@ impl Config {
         let write = || -> io::Result<()> {
             let dir = dir().ok_or_else(|| io::Error::other("no home directory"))?;
             fs::create_dir_all(&dir)?;
-            fs::write(dir.join("config"), self.text())
+            replace(&dir.join("config"), self.text().as_bytes())
         };
         write().map_err(|e| format!("Could not save settings: {e}"))
     }
@@ -196,6 +230,20 @@ fn hotspot_limits() {
     assert!(check_hotspot("", "12345678").is_err());
     assert!(check_hotspot("Home", "1234567").is_err());
     assert!(check_hotspot("Home", "1234567\n8").is_err());
+}
+
+#[test]
+fn replacing_a_file_leaves_its_link_target_alone() {
+    let base = std::env::temp_dir().join(format!("sim7600-link-{}", std::process::id()));
+    fs::create_dir_all(&base).unwrap();
+    let (other, file) = (base.join("other"), base.join("config"));
+    fs::write(&other, "keep").unwrap();
+    fs::hard_link(&other, &file).unwrap();
+    replace(&file, b"new").unwrap();
+    assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

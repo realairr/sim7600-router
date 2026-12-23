@@ -48,10 +48,8 @@ impl Usage {
 
     /// A crash while writing must not lose the month, so replace the file at once.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        let new = dir.join("usage.new");
         fs::create_dir_all(dir)
-            .and_then(|()| fs::write(&new, self.text()))
-            .and_then(|()| fs::rename(&new, dir.join(FILE)))
+            .and_then(|()| crate::config::replace(&dir.join(FILE), self.text().as_bytes()))
             .map_err(|e| format!("Could not save the data usage: {e}"))
     }
 

@@ -272,11 +272,82 @@ fn generation(name: &str) -> Option<modem::Network> {
 fn secret(prompt: &str) -> Result<String, String> {
     eprint!("{prompt}");
     let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
+    let hidden = HiddenInput::new();
+    let read = std::io::stdin().lock().read_line(&mut line);
+    if hidden.0.is_some() {
+        // The Enter key was not echoed either.
+        eprintln!();
+    }
+    drop(hidden);
+    read.map_err(|e| e.to_string())?;
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Turns the terminal echo off until dropped. Holds the old setting, or nothing
+/// when the input is not a terminal.
+#[cfg(unix)]
+struct HiddenInput(Option<libc::termios>);
+
+#[cfg(unix)]
+impl HiddenInput {
+    fn new() -> Self {
+        unsafe {
+            let mut old = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut old) != 0 {
+                return Self(None);
+            }
+            let mut quiet = old;
+            quiet.c_lflag &= !libc::ECHO;
+            let set = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &quiet);
+            Self((set == 0).then_some(old))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        if let Some(old) = &self.0 {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, old) };
+        }
+    }
+}
+
+#[cfg(windows)]
+struct HiddenInput(Option<u32>);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> isize;
+    fn GetConsoleMode(handle: isize, mode: *mut u32) -> i32;
+    fn SetConsoleMode(handle: isize, mode: u32) -> i32;
+}
+
+#[cfg(windows)]
+const STD_INPUT_HANDLE: u32 = -10_i32 as u32;
+
+#[cfg(windows)]
+impl HiddenInput {
+    fn new() -> Self {
+        const ENABLE_ECHO_INPUT: u32 = 0x4;
+        unsafe {
+            let input = GetStdHandle(STD_INPUT_HANDLE);
+            let mut old = 0;
+            let hidden = GetConsoleMode(input, &mut old) != 0
+                && SetConsoleMode(input, old & !ENABLE_ECHO_INPUT) != 0;
+            Self(hidden.then_some(old))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        if let Some(old) = self.0 {
+            unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), old) };
+        }
+    }
 }
 
 fn run(config: Config) -> Result<String, String> {

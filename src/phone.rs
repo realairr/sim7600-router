@@ -313,7 +313,10 @@ pub struct Call {
 
 pub fn call(port: &mut (impl Port + ?Sized)) -> Result<Option<Call>, String> {
     let answer = lines(port, "AT+CLCC", 4).map_err(|e| e.to_string())?;
-    Ok(answer.iter().find_map(|line| parse_call(line)))
+    let calls: Vec<_> = answer.iter().filter_map(|line| parse_call(line)).collect();
+    // A second caller who waits must not hide the call that is going on.
+    let ongoing = calls.iter().find(|call| call.state != CallState::Incoming);
+    Ok(ongoing.or(calls.first()).cloned())
 }
 
 fn parse_call(line: &str) -> Option<Call> {
@@ -477,6 +480,11 @@ mod tests {
             ("+48123456789", CallState::Incoming)
         );
         assert_eq!(parse_call("+CLCC: 2,0,0,1,0,\"\",128"), None);
+        let mut port = Fake::new(
+            b"+CLCC: 1,1,5,0,0,\"+48111\",145\r\n+CLCC: 2,0,0,0,0,\"+48222\",145\r\nOK\r\n",
+        );
+        let current = super::call(&mut port).unwrap().unwrap();
+        assert_eq!(current.state, CallState::Active);
         let mut port = Fake::new(b"OK\r\n");
         dial(&mut port, "+48 123 456 789").unwrap();
         assert_eq!(port.1, b"ATD+48123456789;\r");

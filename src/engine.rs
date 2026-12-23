@@ -171,6 +171,8 @@ pub struct Engine<S> {
     sound: Option<crate::audio::Bridge>,
     /// Sound failed in this call, so do not try again.
     silent: bool,
+    /// The call was dialed or answered here, so the microphone may open.
+    accepted: bool,
     ticks: u32,
     pub state: Snapshot,
 }
@@ -196,6 +198,7 @@ impl<S: System> Engine<S> {
             #[cfg(feature = "calls")]
             sound: None,
             silent: false,
+            accepted: false,
             ticks: 0,
         }
     }
@@ -368,14 +371,25 @@ impl<S: System> Engine<S> {
             }
             return;
         };
-        if self.state.call.is_none() && call.state == CallState::Incoming {
+        let was = self.state.call.as_ref().map(|old| old.state);
+        if call.state == CallState::Incoming && was != Some(CallState::Incoming) {
+            if was.is_some() {
+                // The earlier call ended between two looks.
+                self.end_call();
+                let _ = phone::sound(&mut *port, false);
+            }
+            self.accepted = false;
             self.state.message = format!("{} is calling.", call.number);
         }
         let talking = matches!(call.state, CallState::Active | CallState::Ringing);
         let active = call.state == CallState::Active;
         self.state.call = Some(call);
-        if talking {
+        // The modem can answer on its own. That must not let a caller listen in.
+        if talking && self.accepted {
             self.start_sound(&mut *port, active);
+        } else if active && was != Some(CallState::Active) {
+            self.state.message =
+                "This call was not answered here, so the microphone stays off.".into();
         }
     }
 
@@ -416,6 +430,7 @@ impl<S: System> Engine<S> {
             self.sound = None;
         }
         self.silent = false;
+        self.accepted = false;
         self.state.call = None;
         self.state.muted = false;
     }
@@ -802,6 +817,7 @@ impl<S: System> Engine<S> {
                     return Err("End the current call first.".into());
                 }
                 phone::dial(&mut *self.system.phone()?, &number)?;
+                self.accepted = true;
                 // The network lists the call a moment later.
                 self.system.wait();
                 self.read_call();
@@ -809,6 +825,7 @@ impl<S: System> Engine<S> {
             }
             Command::Answer => {
                 phone::answer(&mut *self.system.phone()?)?;
+                self.accepted = true;
                 self.read_call();
                 Ok(String::new())
             }
@@ -1131,6 +1148,33 @@ mod tests {
         assert_eq!(e.state.call.as_ref().unwrap().state, CallState::Incoming);
         e.read_call();
         assert_eq!(e.state.call, None);
+    }
+
+    #[test]
+    fn opens_the_microphone_only_for_calls_accepted_here() {
+        const RINGS: &[u8] = b"+CLCC: 1,1,4,0,0,\"+48123\",145\r\nOK\r\n";
+        // Sound setup fails on these fakes, which marks the call as silent.
+        const ACTIVE: &[u8] = b"+CLCC: 1,1,0,0,0,\"+48123\",145\r\nOK\r\n";
+        let ready = modem::Status {
+            radio: true,
+            sim: "READY".into(),
+            ..Default::default()
+        };
+
+        let mut e = engine(online());
+        e.state.modem = Some(ready.clone());
+        e.system.answers.extend([RINGS, ACTIVE]);
+        e.read_call();
+        e.read_call();
+        assert!(!e.silent, "sound was tried for a self answered call");
+        assert!(e.state.message.contains("microphone stays off"));
+
+        let mut e = engine(online());
+        e.state.modem = Some(ready);
+        e.system.answers.extend([RINGS, b"OK\r\n", ACTIVE]);
+        e.read_call();
+        e.handle(Command::Answer);
+        assert_eq!(e.silent, cfg!(feature = "calls"));
     }
 
     #[test]

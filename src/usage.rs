@@ -16,7 +16,9 @@ impl Usage {
     pub fn load(dir: &Path) -> Result<Self, String> {
         match fs::read_to_string(dir.join(FILE)) {
             Ok(text) => Ok(Self::parse(&text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                crate::config::check_folder(dir).map(|()| Self::default())
+            }
             Err(e) => Err(format!("Could not read the data usage: {e}")),
         }
     }
@@ -261,4 +263,13 @@ fn prepaid_periods_repeat() {
     for day in number((2000, 1, 1))..number((2101, 1, 1)) {
         assert_eq!(number(date(day)), day);
     }
+}
+
+#[test]
+fn a_missing_folder_is_not_an_empty_history() {
+    let base = std::env::temp_dir().join(format!("sim7600-gone-{}", std::process::id()));
+    assert!(Usage::load(&base).is_err());
+    fs::create_dir_all(&base).unwrap();
+    assert!(Usage::load(&base).is_ok());
+    fs::remove_dir_all(base).unwrap();
 }

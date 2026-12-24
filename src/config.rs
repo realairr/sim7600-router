@@ -66,6 +66,18 @@ pub fn dir() -> Option<PathBuf> {
     }
 }
 
+/// A chosen folder can be on a drive that is not connected. Starting from zero
+/// there would later replace the real settings and data usage.
+pub(crate) fn check_folder(dir: &Path) -> Result<(), String> {
+    if dir.exists() || root().is_some_and(|root| root == dir) {
+        return Ok(());
+    }
+    Err(format!(
+        "The data folder {} is missing. Connect its drive and start the program again.",
+        dir.display()
+    ))
+}
+
 /// Replaces a file without writing through whatever is already there. The
 /// program runs as administrator on Windows, while other programs of this user
 /// can put links in its data folder.
@@ -130,8 +142,9 @@ fn move_files(root: &Path, old: &Path, new: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// False on the first run. A folder on a missing drive is not a first run.
 pub fn exists() -> bool {
-    dir().is_some_and(|dir| dir.join("config").exists())
+    dir().is_some_and(|dir| dir.join("config").exists() || check_folder(&dir).is_err())
 }
 
 fn on(value: bool) -> &'static str {
@@ -198,6 +211,7 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let write = || -> io::Result<()> {
             let dir = dir().ok_or_else(|| io::Error::other("no home directory"))?;
+            check_folder(&dir).map_err(io::Error::other)?;
             fs::create_dir_all(&dir)?;
             replace(&dir.join("config"), self.text().as_bytes())
         };

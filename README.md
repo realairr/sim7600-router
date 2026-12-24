@@ -61,7 +61,7 @@ Tested on real hardware so far: reading the modem's status, switching its USB mo
 
 ## How failover works
 
-The program tests 1.1.1.1 and 8.8.8.8 on port 443 through the primary adapter every four seconds. Three failures in a row turn 4G on, five successes turn it off. If there is no other network when the modem appears, 4G connects at once. It never changes the primary connection. 4G has the best route priority but stays disabled until needed, so it uses no data while the primary works. Automatic failover does not start while roaming.
+The program tests 1.1.1.1 and 8.8.8.8 on port 443 through the primary adapter every four seconds. Three failures in a row turn 4G on, five successes turn it off. If there is no other network when the modem appears, 4G connects at once. It never changes the primary connection. 4G has the best route priority but stays disabled until needed, so it uses no data while the primary works. Automatic failover does not start while roaming, and it disconnects when roaming begins. **Use 4G now** still works.
 
 If you press Disconnect during an outage, failover waits until the primary connection returns.
 

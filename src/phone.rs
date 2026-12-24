@@ -129,16 +129,30 @@ pub fn sms_send(port: &mut (impl Port + ?Sized), number: &str, text: &str) -> Re
     for (i, (length, pdu)) in parts.into_iter().enumerate() {
         send_pdu(port, length, &pdu).map_err(|e| {
             if i == 0 {
-                failed(e)
+                e
             } else {
-                format!("Only {i} of {total} parts were sent: {e}")
+                format!("Only {i} of {total} parts were sent. {e}")
             }
         })?;
     }
     Ok(())
 }
 
-fn send_pdu(port: &mut (impl Port + ?Sized), length: usize, pdu: &str) -> io::Result<()> {
+fn send_pdu(port: &mut (impl Port + ?Sized), length: usize, pdu: &str) -> Result<(), String> {
+    let failed = |e: io::Error| format!("The message was not sent: {e}");
+    open_prompt(port, length).map_err(failed)?;
+    // The network can take a minute. Sending again could charge twice.
+    match lines(port, &format!("{pdu}\x1a"), 60) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(
+            "The network did not confirm the message. It may still arrive, so do not send it again at once."
+                .into(),
+        ),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+fn open_prompt(port: &mut (impl Port + ?Sized), length: usize) -> io::Result<()> {
     write!(port, "AT+CMGS={length}\r")?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = Vec::new();
@@ -154,7 +168,7 @@ fn send_pdu(port: &mut (impl Port + ?Sized), length: usize, pdu: &str) -> io::Re
             Ok(()) => {}
         }
         if byte[0] == b'>' {
-            break;
+            return Ok(());
         }
         seen.push(byte[0]);
         let text = String::from_utf8_lossy(&seen);
@@ -162,8 +176,6 @@ fn send_pdu(port: &mut (impl Port + ?Sized), length: usize, pdu: &str) -> io::Re
             return Err(io::Error::other(text.trim().to_owned()));
         }
     }
-    // The network can take a minute. Sending again could charge twice.
-    lines(port, &format!("{pdu}\x1a"), 60).map(drop)
 }
 
 pub fn valid_code(code: &str) -> bool {

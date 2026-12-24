@@ -291,15 +291,24 @@ impl<S: System> Engine<S> {
         }
         if self.ticks.is_multiple_of(CALL_TICKS) {
             self.read_call();
+            // A call that never started must not open the microphone for the next one.
+            self.accepted &= self.state.call.is_some();
         }
-        if self.over_limit()
+        let reason = if self.over_limit() {
+            Some(LIMIT)
+        } else if !self.manual && self.roaming() {
+            Some(ROAMING)
+        } else {
+            None
+        };
+        if let Some(reason) = reason
             && links
                 .as_ref()
                 .is_some_and(|links| links.lte.as_ref().is_some_and(|lte| lte.up))
         {
             self.manual = false;
             self.policy.reset(false);
-            self.state.message = self.disconnect().err().unwrap_or_else(|| LIMIT.into());
+            self.state.message = self.disconnect().err().unwrap_or_else(|| reason.into());
             self.refresh();
             return;
         }
@@ -325,6 +334,10 @@ impl<S: System> Engine<S> {
             .modem
             .as_ref()
             .is_some_and(|modem| modem.radio && modem.sim == "READY")
+    }
+
+    fn roaming(&self) -> bool {
+        (self.state.modem.as_ref()).is_some_and(modem::Status::roaming)
     }
 
     fn read_sms(&mut self) {
@@ -684,25 +697,32 @@ impl<S: System> Engine<S> {
             return Err(problem);
         }
         if automatic && status.as_ref().is_some_and(modem::Status::roaming) {
-            return Err("The modem is roaming, so automatic failover stays off.".into());
+            return Err(ROAMING.into());
         }
         self.system.up(&self.config.apn)?;
+        let problem = match self.wait_for_internet() {
+            Ok(true) => {
+                self.restart_hotspot();
+                return Ok(());
+            }
+            Ok(false) => "4G has no internet. Check the signal, data plan and APN.".into(),
+            Err(error) => error,
+        };
+        let cleanup = self.system.down().err().unwrap_or_default();
+        Err(format!("{problem} {cleanup}").trim_end().into())
+    }
+
+    fn wait_for_internet(&mut self) -> Result<bool, String> {
         for _ in 0..30 {
             if let Some(lte) = self.system.links()?.lte
                 && lte.ready
                 && self.system.reachable(&lte.link)?
             {
-                self.restart_hotspot();
-                return Ok(());
+                return Ok(true);
             }
             self.system.wait();
         }
-        let cleanup = self.system.down().err().unwrap_or_default();
-        Err(
-            format!("4G has no internet. Check the signal, data plan and APN. {cleanup}")
-                .trim_end()
-                .into(),
-        )
+        Ok(false)
     }
 
     fn disconnect(&mut self) -> Result<(), String> {
@@ -907,6 +927,7 @@ impl<S: System> Engine<S> {
 }
 
 const RESTARTING: &str = "The modem is restarting.";
+const ROAMING: &str = "The modem is roaming, so automatic failover stays off.";
 const LIMIT: &str = "Your data limit is used up. Raise it on the Data page to connect.";
 
 /// What `Snapshot::busy` says while a message goes out.
@@ -941,7 +962,14 @@ pub fn connect_once(apn: &str) -> Result<(), String> {
         apn: apn.into(),
         ..Config::load()
     };
-    Engine::new(Real, config).connect(false)
+    let mut engine = Engine::new(Real, config);
+    if engine.config.limit > 0
+        && let Some(dir) = config::dir()
+    {
+        engine.usage = Some(Usage::load(&dir)?);
+        engine.refresh();
+    }
+    engine.connect(false)
 }
 
 #[cfg(test)]
@@ -954,6 +982,8 @@ mod tests {
         primary: bool,
         primary_ok: bool,
         lte_ok: bool,
+        /// The test of the 4G connection cannot run.
+        broken: bool,
         up: bool,
         roaming: bool,
         no_sim: bool,
@@ -981,6 +1011,9 @@ mod tests {
             })
         }
         fn reachable(&mut self, link: &Link) -> Result<bool, String> {
+            if self.broken && link.name == "lte" {
+                return Err("cannot test".into());
+            }
             Ok(if link.name == "eth" {
                 self.primary_ok
             } else {
@@ -1005,7 +1038,13 @@ mod tests {
             Ok(())
         }
         fn status(&mut self) -> Result<modem::Status, String> {
-            Err("none".into())
+            if !self.roaming {
+                return Err("none".into());
+            }
+            Ok(modem::Status {
+                registration: "roaming",
+                ..Default::default()
+            })
         }
         fn usb_mode(&mut self) -> Option<u16> {
             self.mode.or(Some(modem::NETWORK_CARD))
@@ -1140,6 +1179,44 @@ mod tests {
             assert!(e.system.log.is_empty());
             assert_eq!(e.apply(Command::Connect).is_ok(), roaming);
         }
+    }
+
+    #[test]
+    fn stops_automatic_data_when_roaming_begins() {
+        let mut e = engine(Fake {
+            primary: false,
+            ..online()
+        });
+        probes(&mut e, 1);
+        assert!(e.system.up);
+        e.system.roaming = true;
+        probes(&mut e, 6);
+        assert_eq!(e.system.log, ["up", "down"]);
+        assert_eq!(e.state.message, ROAMING);
+        // A person may still decide to pay for it.
+        e.handle(Command::Connect);
+        probes(&mut e, 6);
+        assert!(e.system.up);
+    }
+
+    #[test]
+    fn a_failed_check_does_not_leave_lte_on() {
+        let mut e = engine(Fake {
+            broken: true,
+            ..online()
+        });
+        assert_eq!(e.apply(Command::Connect), Err("cannot test".into()));
+        assert_eq!(e.system.log, ["up", "down"]);
+    }
+
+    #[test]
+    fn a_call_that_never_started_keeps_the_microphone_off() {
+        let mut e = engine(online());
+        e.accepted = true;
+        for _ in 0..CALL_TICKS {
+            e.tick(&mut |_| {});
+        }
+        assert!(!e.accepted);
     }
 
     #[test]

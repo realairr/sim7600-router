@@ -41,7 +41,7 @@ These are under **Advanced**. Messages and calls need a working SIM, GPS does no
 
 - **Messages** stay in the SIM's memory. Long texts and all alphabets work. The program shows how many messages a text costs.
 - **Calls** use the default microphone and speakers. The window opens when somebody calls. Your carrier must support calls on this modem.
-- **GPS** needs an antenna on the modem's GNSS connector and a view of the sky. It is off until you turn it on.
+- **GPS** needs a separate antenna on the modem's GNSS connector and a view of the sky. The 4G antenna does not work for it. On the Waveshare SIM7600G-H dongle the outside `ANT` connector is for 4G; the GNSS one is inside the case and the antenna is sold separately. GPS is off until you turn it on.
 
 ## Systems
 

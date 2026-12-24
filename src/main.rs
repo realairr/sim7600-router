@@ -229,7 +229,8 @@ fn gps() -> Result<String, String> {
     let mut port = port()?;
     phone::gps_power(&mut *port, true)?;
     eprintln!("Looking for satellites, up to two minutes");
-    let mut result = Err("No position. GPS needs its own antenna and open sky.".into());
+    let mut result =
+        Err("No position. GPS needs a separate antenna (not the 4G one) and open sky.".into());
     for _ in 0..60 {
         if stopped
             .recv_timeout(std::time::Duration::from_secs(2))

@@ -1046,7 +1046,7 @@ impl App {
         let state = &self.state;
         let mut page = column![card(option(
             "GPS",
-            "Works without a SIM card. Needs its own antenna and open sky.",
+            "Works without a SIM card. Needs a separate GPS antenna (not the 4G one) and open sky.",
             state.gps.is_some(),
             |on| Message::Send(Command::Gps(on))
         ))];

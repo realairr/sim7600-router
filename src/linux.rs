@@ -149,7 +149,8 @@ fn remove(uuid: &str, name: &str, call: Call) -> Result<bool, String> {
     }
 }
 
-fn lte_profile(gsm: bool, device: &str, apn: &str, call: Call) -> Result<(), String> {
+/// `gsm` is none for a network card, otherwise it says whether roaming is allowed.
+fn lte_profile(gsm: Option<bool>, device: &str, apn: &str, call: Call) -> Result<(), String> {
     remove(LTE_UUID, LTE_NAME, call)?;
     let metric = METRIC.to_string();
     let mut add = vec![
@@ -158,7 +159,7 @@ fn lte_profile(gsm: bool, device: &str, apn: &str, call: Call) -> Result<(), Str
         "save",
         "no",
         "type",
-        if gsm { "gsm" } else { "ethernet" },
+        if gsm.is_some() { "gsm" } else { "ethernet" },
         "ifname",
         device,
         "con-name",
@@ -175,8 +176,8 @@ fn lte_profile(gsm: bool, device: &str, apn: &str, call: Call) -> Result<(), Str
         "ipv6.method",
         "disabled",
     ];
-    if gsm {
-        add.extend(["gsm.home-only", "yes"]);
+    if let Some(roaming) = gsm {
+        add.extend(["gsm.home-only", if roaming { "no" } else { "yes" }]);
         if apn.is_empty() {
             add.extend(["gsm.auto-config", "yes"]);
         } else {
@@ -203,7 +204,7 @@ fn lte_profile(gsm: bool, device: &str, apn: &str, call: Call) -> Result<(), Str
     Ok(())
 }
 
-pub fn lte_up(apn: &str) -> Result<(), String> {
+pub fn lte_up(apn: &str, roaming: bool) -> Result<(), String> {
     let table = fs::read_to_string("/proc/net/route").map_err(|e| e.to_string())?;
     let lte = interface().ok_or("No network interface from the modem.")?;
     if let Some((name, metric)) = default_routes(&table)
@@ -215,7 +216,7 @@ pub fn lte_up(apn: &str) -> Result<(), String> {
         ));
     }
     if modem::usb_mode() != Some(modem::QMI) {
-        return lte_profile(false, &lte, apn, &mut nm);
+        return lte_profile(None, &lte, apn, &mut nm);
     }
     if !modem_manager() {
         return Err(
@@ -230,7 +231,7 @@ pub fn lte_up(apn: &str) -> Result<(), String> {
                 && usb_parent(&format!("/sys/class/usbmisc/{name}")).is_some()
         })
         .ok_or("No QMI control device for the SIM7600")?;
-    lte_profile(true, &device, apn, &mut nm)
+    lte_profile(Some(roaming), &device, apn, &mut nm)
 }
 
 pub fn lte_down() -> Result<(), String> {
@@ -463,10 +464,10 @@ mod tests {
 
     #[test]
     fn a_failed_connection_leaves_no_profile() {
-        for fail in [true, false] {
+        for (fail, roaming, home_only) in [(true, false, "yes"), (false, true, "no")] {
             let mut calls: Vec<String> = vec![];
             let mut exists = false;
-            let result = lte_profile(true, "cdc-wdm0", "internet", &mut |args| {
+            let result = lte_profile(Some(roaming), "cdc-wdm0", "internet", &mut |args| {
                 calls.push(args.join(" "));
                 exists |= args.contains(&"add");
                 match args {
@@ -479,6 +480,8 @@ mod tests {
             assert!(calls[1].contains("save no type gsm ifname cdc-wdm0"));
             assert!(calls[1].contains("connection.autoconnect no ipv4.route-metric 50"));
             assert!(calls[1].contains("gsm.apn internet"));
+            // A person may pay for roaming, automatic failover may not.
+            assert!(calls[1].contains(&format!("gsm.home-only {home_only}")));
             assert_eq!(calls.last().unwrap().contains("delete"), fail);
         }
     }

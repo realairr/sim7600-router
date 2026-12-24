@@ -287,7 +287,7 @@ fn prefer(index: u32, family: ADDRESS_FAMILY) -> Result<(), String> {
     }
 }
 
-pub fn lte_up(_apn: &str) -> Result<(), String> {
+pub fn lte_up(_apn: &str, _roaming: bool) -> Result<(), String> {
     if !is_admin() {
         return Err(ADMIN.into());
     }

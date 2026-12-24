@@ -98,7 +98,8 @@ pub trait System: Send + 'static {
     fn links(&mut self) -> Result<Links, String>;
     fn reachable(&mut self, link: &Link) -> Result<bool, String>;
     fn prepare(&mut self, apn: &str) -> Result<Option<modem::Status>, String>;
-    fn up(&mut self, apn: &str) -> Result<(), String>;
+    /// Without `roaming` the system must refuse a foreign network, if it can.
+    fn up(&mut self, apn: &str, roaming: bool) -> Result<(), String>;
     fn down(&mut self) -> Result<(), String>;
     fn status(&mut self) -> Result<modem::Status, String>;
     fn usb_mode(&mut self) -> Option<u16>;
@@ -132,8 +133,8 @@ impl System for Real {
         }
         Ok(modem::prepare(apn).ok())
     }
-    fn up(&mut self, apn: &str) -> Result<(), String> {
-        os::lte_up(apn)
+    fn up(&mut self, apn: &str, roaming: bool) -> Result<(), String> {
+        os::lte_up(apn, roaming)
     }
     fn down(&mut self) -> Result<(), String> {
         os::lte_down()
@@ -699,7 +700,7 @@ impl<S: System> Engine<S> {
         if automatic && status.as_ref().is_some_and(modem::Status::roaming) {
             return Err(ROAMING.into());
         }
-        self.system.up(&self.config.apn)?;
+        self.system.up(&self.config.apn, !automatic)?;
         let problem = match self.wait_for_internet() {
             Ok(true) => {
                 self.restart_hotspot();
@@ -1027,7 +1028,7 @@ mod tests {
                 ..Default::default()
             }))
         }
-        fn up(&mut self, _: &str) -> Result<(), String> {
+        fn up(&mut self, _: &str, _: bool) -> Result<(), String> {
             self.log.push("up");
             self.up = true;
             Ok(())

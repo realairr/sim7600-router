@@ -127,7 +127,7 @@ fn apple_script(args: &[&str]) -> String {
     )
 }
 
-pub fn lte_up(_apn: &str) -> Result<(), String> {
+pub fn lte_up(_apn: &str, _roaming: bool) -> Result<(), String> {
     let services = list()?;
     let lte = services
         .iter()

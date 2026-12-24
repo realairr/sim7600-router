@@ -12,7 +12,7 @@ cargo run --release --bin router-gui
 
 On Linux, call sound needs the ALSA headers to build: `libasound2-dev` on Ubuntu, `alsa-lib-devel` on Fedora.
 
-The program is a single portable file. Closing the window leaves it in the tray, and Quit in the tray menu disconnects 4G. On Windows it asks for administrator rights at the start, because it switches a network adapter.
+The program is a single portable file. Closing the window leaves it in the tray, and Quit in the tray menu disconnects 4G. On Windows it stays off until you press **Turn on** and approve administrator rights, which it needs to switch the 4G network card. When it starts at login, it does not ask again.
 
 ## First connection
 

@@ -29,17 +29,15 @@ fn main() -> iced::Result {
     #[cfg(windows)]
     sim7600_router::os::system_dlls_only();
     let hidden = std::env::args().any(|arg| arg == "--hidden");
-    // Switching adapters needs administrator rights, so ask once at the start.
-    #[cfg(windows)]
-    if !sim7600_router::os::is_admin()
-        && !std::env::args().any(|arg| arg == "--no-admin")
-        && sim7600_router::os::relaunch_as_admin(if hidden { "--hidden" } else { "" })
-    {
-        return Ok(());
-    }
     let Some(_lock) = single_instance() else {
         return Ok(());
     };
+    #[cfg(windows)]
+    if !sim7600_router::os::is_admin() && !std::env::args().any(|arg| arg == "--no-admin") {
+        // The copy with administrator rights needs the lock.
+        drop(_lock);
+        return ask_for_admin();
+    }
     #[cfg(windows)]
     startup::update();
     iced::daemon("SIM7600 Router", App::update, App::view)
@@ -50,6 +48,54 @@ fn main() -> iced::Result {
         .theme(|_, _| theme())
         .subscription(|_| window::close_events().map(|_| Message::Closed))
         .run_with(move || App::new(hidden))
+}
+
+/// Nothing runs until the user turns the program on. Windows asks only then.
+#[cfg(windows)]
+fn ask_for_admin() -> iced::Result {
+    fn update(declined: &mut bool, (): ()) -> Task<()> {
+        *declined = !sim7600_router::os::relaunch_as_admin("");
+        if *declined {
+            Task::none()
+        } else {
+            iced::exit()
+        }
+    }
+    fn view(declined: &bool) -> Element<'_, ()> {
+        let note = if *declined {
+            "Still off. Windows did not get your approval."
+        } else {
+            ""
+        };
+        container(
+            column![
+                text("SIM7600 Router is off").size(20),
+                text(
+                    "Turning it on needs administrator rights, because the program \
+                     switches the 4G network card on and off. Windows will ask you \
+                     to approve this."
+                )
+                .color(DIM),
+                button(text("Turn on"))
+                    .padding([8, 12])
+                    .style(|_, status| solid(status))
+                    .on_press(()),
+                text(note).size(12).color(RED),
+            ]
+            .spacing(14)
+            .max_width(360),
+        )
+        .center(Fill)
+        .into()
+    }
+    iced::application("SIM7600 Router", update, view)
+        .settings(iced::Settings {
+            default_text_size: iced::Pixels(13.),
+            ..Default::default()
+        })
+        .window_size(Size::new(580., 430.))
+        .theme(|_| theme())
+        .run()
 }
 
 /// The second copy asks the first one to open its window, then exits.

@@ -138,7 +138,8 @@ fn status() -> Result<String, String> {
     });
     let modem = modem.map_or_else(|error| error, |status| status.to_string());
     Ok(format!(
-        "Primary: {primary}\n4G: {lte}\nModem: {usb}\n{modem}"
+        "Primary: {primary}\n4G: {lte}\nModem: {usb}\n{}",
+        clean(&modem)
     ))
 }
 
@@ -205,6 +206,10 @@ fn clean(text: &str) -> String {
     text.chars().filter(keep).collect()
 }
 
+fn one_line(text: &str) -> String {
+    clean(text).replace('\n', " ")
+}
+
 fn show(list: &[phone::Sms]) -> String {
     if list.is_empty() {
         return "No messages".into();
@@ -217,7 +222,7 @@ fn show(list: &[phone::Sms]) -> String {
             "[{}] {} {}\n  {text}",
             places.join(" "),
             sms.date,
-            clean(&sms.from).replace('\n', " ")
+            one_line(&sms.from)
         )
     };
     list.iter().map(line).collect::<Vec<_>>().join("\n\n")
@@ -393,7 +398,8 @@ fn run(config: Config) -> Result<String, String> {
             },
             if state.lte { "connected" } else { "standby" },
             if state.message.is_empty() { "" } else { " | " },
-            state.message
+            // It can name the sender of a message.
+            one_line(&state.message)
         );
         if line != last {
             println!("{line}");

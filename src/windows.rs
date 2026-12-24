@@ -1,7 +1,7 @@
 //! The modem's adapter gets the lowest metric and stays disabled until it is
 //! needed. Enabling it is then enough to move the traffic and DNS.
 use crate::{Link, Links, Lte, modem};
-use std::{thread::sleep, time::Duration};
+use std::{os::windows::ffi::OsStrExt, path::PathBuf, thread::sleep, time::Duration};
 use windows::{
     Networking::{
         Connectivity::{ConnectionProfile, NetworkInformation},
@@ -21,6 +21,7 @@ use windows::{
             SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDriverInfoW,
             SetupDiGetDeviceInstallParamsW, SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW,
         },
+        Foundation::E_FAIL,
         NetworkManagement::{
             IpHelper::{
                 FreeMibTable, GetIfEntry2, GetIfTable2, GetIpForwardTable2, GetIpInterfaceEntry,
@@ -29,7 +30,10 @@ use windows::{
             Ndis::IfOperStatusUp,
         },
         Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6},
-        UI::Shell::{IsUserAnAdmin, ShellExecuteW},
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            FOLDERID_Windows, IsUserAnAdmin, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
+        },
         UI::WindowsAndMessaging::SW_SHOWNORMAL,
     },
     core::{GUID, HSTRING, PCWSTR, w},
@@ -37,6 +41,7 @@ use windows::{
 
 const ADAPTERS: &str =
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+const CARD: PCWSTR = w!(r"USB\VID_1E0E&PID_9011&MI_00");
 const ADMIN: &str = "Changing the network needs an administrator. Run it as administrator.";
 
 struct Adapter {
@@ -74,6 +79,25 @@ fn adapter() -> Option<Adapter> {
     })
 }
 
+/// Asks Windows, because a program without administrator rights can change the
+/// environment variables that name the same folders.
+pub fn known_folder(id: &GUID) -> Result<PathBuf, String> {
+    unsafe {
+        let text = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).map_err(|e| e.message())?;
+        let path = text.to_string().map_err(|e| e.to_string());
+        CoTaskMemFree(Some(text.0.cast()));
+        path.map(PathBuf::from)
+    }
+}
+
+/// The first connected device that matches, as Windows names it.
+fn present_id(filter: PCWSTR) -> Option<Vec<u16>> {
+    let mut ids = vec![0; 8192];
+    let flags = CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_FILTER_ENUMERATOR;
+    let result = unsafe { CM_Get_Device_ID_ListW(filter, &mut ids, flags) };
+    (result == CR_SUCCESS && ids[0] != 0).then_some(ids)
+}
+
 /// Windows has a driver for RNDIS network cards, but the modem does not say that
 /// it is one. This picks that driver, like choosing it by hand in Device Manager.
 pub fn install_adapter() -> Result<(), String> {
@@ -83,7 +107,17 @@ pub fn install_adapter() -> Result<(), String> {
     if !is_admin() {
         return Err(ADMIN.into());
     }
-    with_rndis_driver(|set, device, driver| unsafe {
+    // The card appears a moment after the modem itself.
+    let id = (0..40)
+        .find_map(|_| {
+            let id = present_id(CARD);
+            if id.is_none() {
+                sleep(Duration::from_millis(250));
+            }
+            id
+        })
+        .ok_or("Windows does not see the modem's network card. Plug the modem in again.")?;
+    with_rndis_driver(&id, |set, device, driver| unsafe {
         DiInstallDevice(
             None,
             set,
@@ -104,23 +138,22 @@ pub fn install_adapter() -> Result<(), String> {
     Err("The 4G adapter did not start.".into())
 }
 
+/// An empty ID would open the root device of the whole computer.
 fn with_rndis_driver(
+    id: &[u16],
     action: impl FnOnce(HDEVINFO, &SP_DEVINFO_DATA, &SP_DRVINFO_DATA_V2_W) -> windows::core::Result<()>,
 ) -> windows::core::Result<()> {
-    let mut ids = vec![0; 8192];
-    let flags = CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_FILTER_ENUMERATOR;
-    let inf =
-        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()) + r"\INF\rndiscmp.inf";
+    let inf = known_folder(&FOLDERID_Windows)
+        .map_err(|e| windows::core::Error::new(E_FAIL, e))?
+        .join(r"INF\rndiscmp.inf");
     unsafe {
-        // An unknown device leaves the list empty, and opening it then fails.
-        CM_Get_Device_ID_ListW(w!(r"USB\VID_1E0E&PID_9011&MI_00"), &mut ids, flags);
         let set = SetupDiCreateDeviceInfoList(None, None)?;
         let find = || {
             let mut device = SP_DEVINFO_DATA {
                 cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
                 ..Default::default()
             };
-            SetupDiOpenDeviceInfoW(set, PCWSTR(ids.as_ptr()), None, 0, Some(&mut device))?;
+            SetupDiOpenDeviceInfoW(set, PCWSTR(id.as_ptr()), None, 0, Some(&mut device))?;
             let mut params = SP_DEVINSTALL_PARAMS_W {
                 cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
                 ..Default::default()
@@ -128,7 +161,11 @@ fn with_rndis_driver(
             SetupDiGetDeviceInstallParamsW(set, Some(&device), &mut params)?;
             params.Flags |= DI_ENUMSINGLEINF;
             params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
-            for (to, from) in params.DriverPath.iter_mut().zip(inf.encode_utf16()) {
+            for (to, from) in params
+                .DriverPath
+                .iter_mut()
+                .zip(inf.as_os_str().encode_wide())
+            {
                 *to = from;
             }
             SetupDiSetDeviceInstallParamsW(set, Some(&device), &params)?;
@@ -251,15 +288,15 @@ fn prefer(index: u32, family: ADDRESS_FAMILY) -> Result<(), String> {
 }
 
 pub fn lte_up(_apn: &str) -> Result<(), String> {
+    if !is_admin() {
+        return Err(ADMIN.into());
+    }
     install_adapter()?;
     let adapter = adapter().ok_or_else(|| match modem::usb_mode() {
         None => "No modem. Connect the SIM7600 over USB.".to_owned(),
         Some(modem::RNDIS) => "The 4G adapter is not ready yet. Try again in a moment.".into(),
         Some(_) => "The modem is not in RNDIS mode yet.".into(),
     })?;
-    if !is_admin() {
-        return Err(ADMIN.into());
-    }
     if adapter.disabled {
         let result = unsafe { CM_Enable_DevNode(adapter.node, 0) };
         if result != CR_SUCCESS {
@@ -393,13 +430,19 @@ pub fn relaunch_as_admin(args: &str) -> bool {
 #[test]
 #[ignore = "needs the modem in RNDIS mode and an administrator"]
 fn installs_the_adapter() {
-    with_rndis_driver(|_, _, driver| {
+    with_rndis_driver(&present_id(CARD).unwrap(), |_, _, driver| {
         println!("{}", String::from_utf16_lossy(&driver.Description));
         Ok(())
     })
     .unwrap();
     install_adapter().unwrap();
     assert!(adapter().unwrap().disabled);
+}
+
+#[test]
+fn a_missing_device_has_no_id() {
+    assert_eq!(present_id(w!(r"USB\VID_0000&PID_0000&MI_00")), None);
+    assert!(present_id(w!("ROOT")).is_some());
 }
 
 #[test]

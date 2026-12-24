@@ -1,4 +1,6 @@
 //! Start at login, hidden in the tray.
+#[cfg(windows)]
+use sim7600_router::os::known_folder;
 use std::path::PathBuf;
 #[cfg(not(windows))]
 use std::{fs, io};
@@ -37,20 +39,6 @@ fn schtasks(args: &[&str]) -> Result<(), String> {
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-    }
-}
-
-#[cfg(windows)]
-fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
-    use windows::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath},
-    };
-    unsafe {
-        let text = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).map_err(|e| e.message())?;
-        let path = text.to_string().map_err(|e| e.to_string());
-        CoTaskMemFree(Some(text.0.cast()));
-        path.map(PathBuf::from)
     }
 }
 

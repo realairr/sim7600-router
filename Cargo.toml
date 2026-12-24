@@ -2,6 +2,9 @@
 name = "sim7600-router"
 version = "0.2.0"
 edition = "2024"
+description = "Tray program and CLI for the SIM7600G-H USB modem: 4G failover, hotspot, SMS, calls and GPS"
+license = "Apache-2.0"
+repository = "https://github.com/realairr/sim7600-router"
 default-run = "router"
 
 [lib]

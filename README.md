@@ -79,3 +79,7 @@ router gps
 ```
 
 `router help` lists everything. Close the window before you change settings here. Only `router run` counts data and switches the USB mode by itself. `SIM7600_ROUTER_DIR` sets another data folder.
+
+## License
+
+[Apache 2.0](LICENSE). Copyright 2026 airr_.

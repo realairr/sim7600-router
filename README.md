@@ -2,6 +2,8 @@
 
 A small tray program for the SIM7600G-H USB modem. Plug the modem in when your internet is gone and it puts the computer online over 4G, with 3G and 2G as fallback. It can also watch your normal connection, take over when it fails and step back when it returns. Text messages, calls and GPS work from the same window.
 
+![The main window, with example data](docs/window.png)
+
 ## Run
 
 Install [stable Rust](https://rustup.rs/), then:

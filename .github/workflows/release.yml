@@ -1,0 +1,64 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
+          # The oldest Ubuntu, because a build needs the same or a newer glibc.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      FILE: sim7600-router-${{ github.ref_name }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must match the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" <(tr -d '\r' < Cargo.toml)
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo test --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: |
+          mkdir "$FILE"
+          cp README.md LICENSE "$FILE"
+          cd target/${{ matrix.target }}/release
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp router.exe router-gui.exe "$GITHUB_WORKSPACE/$FILE"
+            cd "$GITHUB_WORKSPACE" && 7z a "$FILE.zip" "$FILE"
+          else
+            cp router router-gui "$GITHUB_WORKSPACE/$FILE"
+            cd "$GITHUB_WORKSPACE" && tar czf "$FILE.tar.gz" "$FILE"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            *.zip
+            *.tar.gz
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: |
+          sha256sum sim7600-router-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "SIM7600 Router ${GITHUB_REF_NAME#v}" --generate-notes sim7600-router-* SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

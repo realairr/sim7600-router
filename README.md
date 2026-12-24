@@ -6,7 +6,11 @@ A small tray program for the SIM7600G-H USB modem. Plug the modem in when your i
 
 ## Run
 
-Install [stable Rust](https://rustup.rs/), then:
+Download the file for your system from [Releases](https://github.com/realairr/sim7600-router/releases) and unpack it. `router-gui` is the window, `router` is the command line.
+
+The files are not signed. On Windows choose **More info > Run anyway**. On macOS run `xattr -d com.apple.quarantine router router-gui` first.
+
+To build it yourself, install [stable Rust](https://rustup.rs/), then:
 
 ```sh
 cargo run --release --bin router-gui

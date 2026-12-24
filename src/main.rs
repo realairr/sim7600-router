@@ -124,15 +124,19 @@ fn main() -> ExitCode {
 fn status() -> Result<String, String> {
     let links = os::links()?;
     let primary = links.primary.map_or("none".into(), |link| link.name);
+    let modem = os::modem_status();
+    let problem = modem
+        .as_ref()
+        .is_ok_and(|status| status.problem().is_some());
     let lte = match links.lte {
-        Some(lte) if lte.ready => "connected",
+        Some(lte) if lte.ready && !problem => "connected",
         Some(_) => "standby",
         None => "no network interface",
     };
     let usb = modem::usb_mode().map_or("not connected".into(), |mode| {
         format!("{} ({mode:04x})", modem::mode_name(mode))
     });
-    let modem = os::modem_status().map_or_else(|error| error, |status| status.to_string());
+    let modem = modem.map_or_else(|error| error, |status| status.to_string());
     Ok(format!(
         "Primary: {primary}\n4G: {lte}\nModem: {usb}\n{modem}"
     ))

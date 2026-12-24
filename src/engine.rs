@@ -477,6 +477,11 @@ impl<S: System> Engine<S> {
             self.switched = false;
             return false;
         }
+        // The card comes up by itself, and only an administrator can turn it off.
+        #[cfg(all(windows, not(test)))]
+        if !os::is_admin() {
+            return false;
+        }
         // A modem that ignores the command must not restart forever. ModemManager
         // can connect in QMI mode, so there is no need to fight it.
         if self.switched || (cfg!(target_os = "linux") && os::serial_free().is_err()) {
@@ -545,7 +550,10 @@ impl<S: System> Engine<S> {
             }
         };
         self.state.primary = links.primary.as_ref().map(|link| link.name.clone());
-        self.state.lte = links.lte.as_ref().is_some_and(|lte| lte.ready);
+        // Without a SIM the card still has an address, but only the computer and
+        // the modem talk over it. That is no connection and no mobile data.
+        let no_sim = (self.state.modem.as_ref()).is_some_and(|modem| modem.problem().is_some());
+        self.state.lte = !no_sim && links.lte.as_ref().is_some_and(|lte| lte.ready);
         self.state.usb_mode = self.system.usb_mode();
         self.state.manual = self.manual;
         self.state.paused = self.paused;
@@ -555,6 +563,7 @@ impl<S: System> Engine<S> {
                 let now = Instant::now();
                 // Counters restart from zero with the adapter.
                 if let Some((received, sent, at)) = self.counters
+                    && !no_sim
                     && lte.received >= received
                     && lte.sent >= sent
                 {
@@ -1069,6 +1078,29 @@ mod tests {
         assert!(e.system.log.is_empty());
         probes(&mut e, 1);
         assert_eq!(e.system.log, ["up"]);
+    }
+
+    #[test]
+    fn a_card_without_a_sim_is_no_connection() {
+        let mut e = engine(Fake {
+            up: true,
+            ..online()
+        });
+        e.state.modem = Some(modem::Status {
+            sim: "not inserted".into(),
+            ..Default::default()
+        });
+        e.refresh();
+        e.system.received = 5000;
+        e.refresh();
+        assert!(!e.state.lte);
+        assert_eq!(e.state.used, 0);
+        // Only what passes after the SIM is ready counts.
+        e.state.modem = None;
+        e.system.received = 5100;
+        e.refresh();
+        assert!(e.state.lte);
+        assert_eq!(e.state.used, 100);
     }
 
     #[test]

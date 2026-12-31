@@ -45,6 +45,7 @@ impl Usage {
 
     /// A crash while writing must not lose the month, so replace the file at once.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        crate::config::check_folder(dir)?;
         fs::create_dir_all(dir)
             .and_then(|()| crate::config::replace(&dir.join(FILE), self.text().as_bytes()))
             .map_err(|e| format!("Could not save the data usage: {e}"))
@@ -269,6 +270,7 @@ fn prepaid_periods_repeat() {
 fn a_missing_folder_is_not_an_empty_history() {
     let base = std::env::temp_dir().join(format!("sim7600-gone-{}", std::process::id()));
     assert!(Usage::load(&base).is_err());
+    assert!(Usage::default().save(&base).is_err() && !base.exists());
     fs::create_dir_all(&base).unwrap();
     assert!(Usage::load(&base).is_ok());
     fs::remove_dir_all(base).unwrap();

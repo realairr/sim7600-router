@@ -321,6 +321,8 @@ pub enum CallState {
 pub struct Call {
     pub number: String,
     pub state: CallState,
+    /// Started from this side.
+    pub outgoing: bool,
 }
 
 pub fn call(port: &mut (impl Port + ?Sized)) -> Result<Option<Call>, String> {
@@ -352,6 +354,7 @@ fn parse_call(line: &str) -> Option<Call> {
         }
         .into(),
         state,
+        outgoing: field.get(1)?.trim() == "0",
     })
 }
 

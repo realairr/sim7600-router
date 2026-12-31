@@ -180,8 +180,8 @@ pub struct Engine<S> {
     sound: Option<crate::audio::Bridge>,
     /// Sound failed in this call, so do not try again.
     silent: bool,
-    /// The call was dialed or answered here, so the microphone may open.
-    accepted: bool,
+    /// The microphone may open for a call dialed (true) or answered (false) here.
+    accepted: Option<bool>,
     installed: bool,
     ticks: u32,
     pub state: Snapshot,
@@ -208,7 +208,7 @@ impl<S: System> Engine<S> {
             #[cfg(feature = "calls")]
             sound: None,
             silent: false,
-            accepted: false,
+            accepted: None,
             installed: false,
             ticks: 0,
         }
@@ -293,10 +293,14 @@ impl<S: System> Engine<S> {
         if self.ticks.is_multiple_of(CALL_TICKS) {
             self.read_call();
             // A call that never started must not open the microphone for the next one.
-            self.accepted &= self.state.call.is_some();
+            if self.state.call.is_none() {
+                self.accepted = None;
+            }
         }
         let reason = if self.over_limit() {
             Some(LIMIT)
+        } else if !self.manual && self.usage.is_none() {
+            Some(UNCOUNTED)
         } else if !self.manual && self.roaming() {
             Some(ROAMING)
         } else {
@@ -415,14 +419,16 @@ impl<S: System> Engine<S> {
                 self.end_call();
                 let _ = phone::sound(&mut *port, false);
             }
-            self.accepted = false;
+            self.accepted = None;
             self.state.message = format!("{} is calling.", call.number);
         }
         let talking = matches!(call.state, CallState::Active | CallState::Ringing);
         let active = call.state == CallState::Active;
+        let accepted = self.accepted == Some(call.outgoing);
         self.state.call = Some(call);
-        // The modem can answer on its own. That must not let a caller listen in.
-        if talking && self.accepted {
+        // The modem can answer on its own. That must not let a caller listen in,
+        // also right after a number was dialed here and the call did not start.
+        if talking && accepted {
             self.start_sound(&mut *port, active);
         } else if active && was != Some(CallState::Active) {
             self.state.message =
@@ -467,7 +473,7 @@ impl<S: System> Engine<S> {
             self.sound = None;
         }
         self.silent = false;
-        self.accepted = false;
+        self.accepted = None;
         self.state.call = None;
         self.state.muted = false;
     }
@@ -484,7 +490,9 @@ impl<S: System> Engine<S> {
 
     /// Puts the modem in network card mode. True when it is restarting.
     fn switch_usb(&mut self) -> bool {
-        let Some(mode) = self.state.usb_mode.filter(|_| self.config.auto_usb) else {
+        // Without the data folder these are not the settings of this user.
+        let allowed = self.config.auto_usb && self.usage.is_some();
+        let Some(mode) = self.state.usb_mode.filter(|_| allowed) else {
             return false;
         };
         if mode == modem::NETWORK_CARD {
@@ -693,6 +701,10 @@ impl<S: System> Engine<S> {
         if self.over_limit() {
             return Err(LIMIT.into());
         }
+        // The settings can be missing with the usage, and the limit with them.
+        if self.usage.is_none() && (automatic || self.config.limit > 0) {
+            return Err(UNCOUNTED.into());
+        }
         let status = self.system.prepare(&self.config.apn)?;
         if let Some(problem) = status.as_ref().and_then(modem::Status::problem) {
             return Err(problem);
@@ -873,7 +885,7 @@ impl<S: System> Engine<S> {
                     return Err("End the current call first.".into());
                 }
                 phone::dial(&mut *self.system.phone()?, &number)?;
-                self.accepted = true;
+                self.accepted = Some(true);
                 // The network lists the call a moment later.
                 self.system.wait();
                 self.read_call();
@@ -881,7 +893,7 @@ impl<S: System> Engine<S> {
             }
             Command::Answer => {
                 phone::answer(&mut *self.system.phone()?)?;
-                self.accepted = true;
+                self.accepted = Some(false);
                 self.read_call();
                 Ok(String::new())
             }
@@ -930,6 +942,7 @@ impl<S: System> Engine<S> {
 const RESTARTING: &str = "The modem is restarting.";
 const ROAMING: &str = "The modem is roaming, so automatic failover stays off.";
 const LIMIT: &str = "Your data limit is used up. Raise it on the Data page to connect.";
+const UNCOUNTED: &str = "The data usage cannot be read, so 4G stays off. Check the data folder and start the program again.";
 
 /// What `Snapshot::busy` says while a message goes out.
 pub const SENDING: &str = "Sending the message";
@@ -964,9 +977,7 @@ pub fn connect_once(apn: &str) -> Result<(), String> {
         ..Config::load()
     };
     let mut engine = Engine::new(Real, config);
-    if engine.config.limit > 0
-        && let Some(dir) = config::dir()
-    {
+    if let Some(dir) = config::dir() {
         engine.usage = Some(Usage::load(&dir)?);
         engine.refresh();
     }
@@ -1213,11 +1224,33 @@ mod tests {
     #[test]
     fn a_call_that_never_started_keeps_the_microphone_off() {
         let mut e = engine(online());
-        e.accepted = true;
+        e.accepted = Some(true);
         for _ in 0..CALL_TICKS {
             e.tick(&mut |_| {});
         }
-        assert!(!e.accepted);
+        assert_eq!(e.accepted, None);
+    }
+
+    #[test]
+    fn unreadable_usage_keeps_automatic_lte_off() {
+        let mut e = engine(Fake {
+            primary_ok: false,
+            up: true,
+            ..online()
+        });
+        e.usage = None;
+        // Adopted from an earlier run, and then an outage.
+        e.policy.reset(true);
+        probes(&mut e, 10);
+        assert_eq!(e.system.log, ["down"]);
+        assert_eq!(e.state.message, UNCOUNTED);
+        // A person may connect, but not past a limit that cannot be checked.
+        assert!(e.apply(Command::Connect).is_ok());
+        probes(&mut e, 2);
+        assert!(e.system.up);
+        e.handle(Command::Disconnect);
+        e.config.limit = 1;
+        assert_eq!(e.apply(Command::Connect), Err(UNCOUNTED.into()));
     }
 
     #[test]
@@ -1307,6 +1340,14 @@ mod tests {
         e.read_call();
         assert!(!e.silent, "sound was tried for a self answered call");
         assert!(e.state.message.contains("microphone stays off"));
+
+        // The modem answered a caller by itself just after a number was dialed here.
+        let mut e = engine(online());
+        e.state.modem = Some(ready.clone());
+        e.system.answers.extend([b"OK\r\n".as_slice(), ACTIVE]);
+        e.handle(Command::Dial("+48123".into()));
+        assert!(e.state.call.is_some());
+        assert!(!e.silent, "sound was tried for a caller");
 
         let mut e = engine(online());
         e.state.modem = Some(ready);

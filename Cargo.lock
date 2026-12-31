@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "sim7600-router"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "cpal",
  "ctrlc",
